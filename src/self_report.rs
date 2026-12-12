@@ -6,11 +6,13 @@
 //! `raw` summary keys without `raw.serialClaim` or credentials.
 
 use crate::contract::{Device, Observation, Source};
+use crate::internal_micro_otter::SelfReportConfig;
 use crate::micro_otter::{ProjectionContext, project_inventory};
 use crate::profinet::CaptureInterface;
-use micro_otter::{CollectOptions, InventoryDocument, collect_inventory};
+use micro_otter::{InventoryDocument, collect_inventory_with_config};
 use serde_json::Map;
 use std::path::Path;
+use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Default)]
@@ -25,8 +27,32 @@ pub async fn collect(
     selected_source_mac: &str,
     capture_interfaces: &[CaptureInterface],
 ) -> SelfReportOutput {
-    let options = CollectOptions::all_sections().with_agent_id(Uuid::new_v4());
-    let document = match collect_inventory(&options).await {
+    collect_with_config(
+        selected_interface,
+        selected_source_mac,
+        capture_interfaces,
+        &SelfReportConfig::default(),
+    )
+    .await
+}
+
+pub async fn collect_with_config(
+    selected_interface: &str,
+    selected_source_mac: &str,
+    capture_interfaces: &[CaptureInterface],
+    config: &SelfReportConfig,
+) -> SelfReportOutput {
+    let micro_config = match config.to_micro_otter_config() {
+        Ok(cfg) => Arc::new(cfg),
+        Err(error) => {
+            return SelfReportOutput {
+                device: None,
+                unresolved: None,
+                warnings: vec![error],
+            };
+        }
+    };
+    let document = match collect_inventory_with_config(micro_config, Uuid::new_v4()).await {
         Ok(document) => document,
         Err(error) => {
             return SelfReportOutput {

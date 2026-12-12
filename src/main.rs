@@ -253,6 +253,8 @@ pub struct ScannerConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub self_report: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_report_config: Option<otserver_otter::internal_micro_otter::SelfReportConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub no_s7: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_enip: Option<bool>,
@@ -415,6 +417,7 @@ pub struct ScanOptions {
     pub protocols: ProtocolOptions,
     pub allow_dcp_source: bool,
     pub self_report: bool,
+    pub self_report_config: otserver_otter::internal_micro_otter::SelfReportConfig,
     pub snmp: Vec<snmp::Settings>,
     pub opcua: otserver_otter::protocols::OpcuaSettings,
     pub ads: otserver_otter::protocols::AdsSettings,
@@ -957,6 +960,12 @@ pub fn resolve_scan(
         }
     };
 
+    let self_report_enabled = args.self_report || config.self_report.unwrap_or(false);
+    let self_report_config = config.self_report_config.clone().unwrap_or_default();
+    if self_report_enabled {
+        self_report_config.to_micro_otter_config()?;
+    }
+
     Ok(ScanOptions {
         targets,
         interface,
@@ -967,7 +976,8 @@ pub fn resolve_scan(
             .unwrap_or_else(|| PathBuf::from("otserver-scan.json")),
         protocols,
         allow_dcp_source: args.allow_dcp_source || config.allow_dcp_source.unwrap_or(false),
-        self_report: args.self_report || config.self_report.unwrap_or(false),
+        self_report: self_report_enabled,
+        self_report_config,
         snmp: config
             .snmp
             .as_ref()
@@ -1913,7 +1923,13 @@ async fn scan_with_cdp_capture(
         let selected = options.interface.clone();
         let mac = source_mac.clone();
         let ifaces = interfaces.as_deref().unwrap_or_default().to_vec();
-        let report = otserver_otter::self_report::collect(&selected, &mac, &ifaces).await;
+        let report = otserver_otter::self_report::collect_with_config(
+            &selected,
+            &mac,
+            &ifaces,
+            &options.self_report_config,
+        )
+        .await;
         if let Some(device) = report.device {
             devices.push(device);
         }
@@ -3428,6 +3444,7 @@ mod tests {
             no_io_link: Some(false),
             allow_dcp_source: Some(false),
             self_report: Some(true),
+            self_report_config: Some(otserver_otter::internal_micro_otter::SelfReportConfig::default()),
             no_s7: Some(true),
             no_enip: Some(false),
             no_bacnet: Some(true),
@@ -4679,6 +4696,7 @@ mod tests {
             protocols: ProtocolOptions::default(),
             allow_dcp_source: false,
             self_report: false,
+            self_report_config: Default::default(),
             snmp: vec![snmp::Settings::default()],
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
@@ -4738,6 +4756,7 @@ mod tests {
             protocols,
             allow_dcp_source: false,
             self_report: false,
+            self_report_config: Default::default(),
             snmp: Vec::new(),
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
@@ -4939,6 +4958,7 @@ mod tests {
             protocols: no_protocols(),
             allow_dcp_source: false,
             self_report: false,
+            self_report_config: Default::default(),
             snmp: Vec::new(),
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
@@ -5091,6 +5111,7 @@ mod tests {
             protocols,
             allow_dcp_source: false,
             self_report: false,
+            self_report_config: Default::default(),
             snmp: Vec::new(),
             opcua: protocols::OpcuaSettings {
                 ports: vec![port],
@@ -5169,6 +5190,7 @@ mod tests {
             protocols,
             allow_dcp_source: false,
             self_report: false,
+            self_report_config: Default::default(),
             snmp: Vec::new(),
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
@@ -5221,6 +5243,7 @@ mod tests {
             protocols,
             allow_dcp_source: false,
             self_report: false,
+            self_report_config: Default::default(),
             snmp: vec![snmp::Settings {
                 version: Some("unsupported".into()),
                 ..snmp::Settings::default()
@@ -5301,6 +5324,7 @@ mod tests {
             protocols: ProtocolOptions::default(),
             allow_dcp_source: false,
             self_report: false,
+            self_report_config: Default::default(),
             snmp: vec![snmp::Settings::default()],
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
@@ -5335,6 +5359,7 @@ mod tests {
                 protocols: no_protocols(),
                 allow_dcp_source: false,
                 self_report: false,
+            self_report_config: Default::default(),
                 snmp: Vec::new(),
                 opcua: protocols::OpcuaSettings::default(),
                 ads: protocols::AdsSettings::default(),
@@ -5556,6 +5581,7 @@ mod tests {
                 protocols: no_protocols(),
                 allow_dcp_source: false,
                 self_report: false,
+            self_report_config: Default::default(),
                 snmp: Vec::new(),
                 opcua: protocols::OpcuaSettings::default(),
                 ads: protocols::AdsSettings::default(),
@@ -6477,6 +6503,7 @@ mod tests {
                     },
                     allow_dcp_source: false,
                     self_report: false,
+            self_report_config: Default::default(),
                     snmp: Vec::new(),
                     opcua: protocols::OpcuaSettings::default(),
                     ads: protocols::AdsSettings::default(),

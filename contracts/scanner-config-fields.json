@@ -42,6 +42,7 @@
   "opcuaUsername",
   "output",
   "selfReport",
+  "selfReportConfig",
   "serverUrl",
   "site",
   "snmp",

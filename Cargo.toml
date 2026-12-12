@@ -33,7 +33,7 @@ iec61850-client = { version = "0.2", default-features = false, features = ["std"
 iec61850-mms = { version = "0.2", default-features = false, features = ["std"] }
 iec61850-model = { version = "0.2", default-features = false, features = ["std"] }
 jsonschema = { version = "0.58.6", default-features = false }
-micro-otter = { path = "micro-otter", default-features = false, features = ["collect", "client"] }
+micro-otter = { path = "micro-otter", default-features = false, features = ["collect", "client", "server"] }
 
 
 [target.'cfg(windows)'.dependencies]

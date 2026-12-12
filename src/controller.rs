@@ -154,7 +154,7 @@ struct ScannerReport {
     build_target: &'static str,
     os_version: String,
     binary_digest: String,
-    capabilities: [&'static str; 7],
+    capabilities: [&'static str; 8],
     interfaces: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     computer_name: Option<String>,
@@ -163,6 +163,8 @@ struct ScannerReport {
     passive_dropped: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     passive_status: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    internal_micro_otter: Option<otserver_otter::internal_micro_otter::InternalMicroOtterStatus>,
 }
 
 #[cfg(target_os = "linux")]
@@ -279,12 +281,14 @@ fn scanner_report() -> Result<ScannerReport, Error> {
             "self-report-v1",
             "self-report-v2",
             "micro-otter-v1",
+            "internal-micro-otter-v1",
         ],
         interfaces,
         computer_name,
         network_adapters,
         passive_dropped: None,
         passive_status: None,
+        internal_micro_otter: None,
     })
 }
 
@@ -319,6 +323,8 @@ enum Poll {
         retry_after_seconds: u64,
         #[serde(default)]
         passive: Option<otserver_otter::passive::PassivePolicy>,
+        #[serde(default, rename = "internalMicroOtter")]
+        internal_micro_otter: Option<otserver_otter::internal_micro_otter::InternalMicroOtterPolicy>,
     },
     Run {
         run: Assignment,
@@ -1512,6 +1518,7 @@ fn mapped_config(
         "noLldp",
         "noCdp",
         "selfReport",
+        "selfReportConfig",
         "opcuaPorts",
         "adsSourceNetId",
         "adsTargetNetIds",
@@ -2586,16 +2593,27 @@ async fn run_initialized(
     eprintln!("Polling controller.");
     let settings = state.settings.clone();
     let mut passive = PassiveSession::default();
+    let mut internal_micro_otter = otserver_otter::internal_micro_otter::InternalMicroOtterRuntime::new(
+        otserver_otter::internal_micro_otter::resolve_internal_paths(Some(store.path())),
+    );
     loop {
-        let delay = poll_once(
+        let delay = match poll_once_with_internal(
             &mut api,
             &store,
             &mut state,
             &mut passive,
+            Some(&mut internal_micro_otter),
             settings.poll_seconds,
             settings.file_credentials,
         )
-        .await?;
+        .await
+        {
+            Ok(delay) => delay,
+            Err(error) => {
+                internal_micro_otter.stop().await;
+                return Err(error);
+            }
+        };
         tokio::time::sleep(delay).await;
     }
 }
@@ -2759,11 +2777,24 @@ pub(super) fn install_from_gui() -> Result<String, String> {
     install::install(None, true)
 }
 
+#[cfg(test)]
 async fn poll_once(
     api: &mut Api,
     store: &store::Store,
     state: &mut State,
     passive: &mut PassiveSession,
+    poll_seconds: u64,
+    file_credentials: bool,
+) -> Result<Duration, Error> {
+    poll_once_with_internal(api, store, state, passive, None, poll_seconds, file_credentials).await
+}
+
+async fn poll_once_with_internal(
+    api: &mut Api,
+    store: &store::Store,
+    state: &mut State,
+    passive: &mut PassiveSession,
+    internal_micro_otter: Option<&mut otserver_otter::internal_micro_otter::InternalMicroOtterRuntime>,
     poll_seconds: u64,
     file_credentials: bool,
 ) -> Result<Duration, Error> {
@@ -2795,12 +2826,19 @@ async fn poll_once(
         }
         let mut report = scanner_report()?;
         passive.decorate_report(&mut report);
+        if let Some(runtime) = internal_micro_otter.as_deref() {
+            report.internal_micro_otter = Some(runtime.status().clone());
+        }
         let poll: Poll = api.post("api/otter/v1/poll", json!(report)).await?;
         match poll {
             Poll::Idle {
                 retry_after_seconds,
                 passive: policy,
+                internal_micro_otter: internal_policy,
             } => {
+                if let Some(runtime) = internal_micro_otter {
+                    runtime.reconcile_policy(internal_policy.as_ref()).await;
+                }
                 if let Some(run) = &mut state.assignment {
                     run.phase = Phase::Terminal;
                 }

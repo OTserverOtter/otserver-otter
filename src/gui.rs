@@ -4,6 +4,9 @@ use crate::{
 };
 use eframe::egui;
 use otserver_otter::contract::Device;
+use otserver_otter::internal_micro_otter::{
+    self, DiskInitSummary, InternalMicroOtterStatus,
+};
 use otserver_otter::profinet::{self, CaptureInterface};
 use otserver_otter::protocols::{OpcuaCredential, OpcuaCredentials};
 use otserver_otter::snmp::{Credentials as SnmpCredentials, Settings as SnmpSettings};
@@ -32,6 +35,24 @@ enum ScanMessage {
 enum ControllerMessage {
     Enrolled,
     Installed(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MicroOtterGuiSecurityMode {
+    #[default]
+    Password,
+    MtlsPq,
+    None,
+}
+
+enum MicroOtterGuiMessage {
+    Initialized {
+        summary: DiskInitSummary,
+        auto_start: bool,
+    },
+    Started(InternalMicroOtterStatus),
+    Stopped,
+    Error(String),
 }
 
 fn local_scan_configs(configs: Vec<(String, ScannerConfig)>) -> Vec<(String, ScannerConfig)> {
@@ -301,6 +322,18 @@ pub struct GuiApp {
     controller_info: Option<controller::EnrollmentInfo>,
     controller_status: String,
     controller_rx: Option<Receiver<Result<ControllerMessage, String>>>,
+    micro_otter_setup_open: bool,
+    micro_otter_security_mode: MicroOtterGuiSecurityMode,
+    micro_otter_setup_username: String,
+    micro_otter_setup_password: String,
+    micro_otter_setup_show_password: bool,
+    micro_otter_setup_ca_file: String,
+    micro_otter_summary: Option<DiskInitSummary>,
+    micro_otter_status: String,
+    micro_otter_running: bool,
+    micro_otter_busy: bool,
+    micro_otter_stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    micro_otter_rx: Option<Receiver<MicroOtterGuiMessage>>,
     ack_authorized: bool,
 
     interfaces: Vec<CaptureInterface>,
@@ -383,6 +416,18 @@ impl GuiApp {
             controller_status:
                 "Not enrolled. Create a scanner in OTserver and copy its enrollment token.".into(),
             controller_rx: None,
+            micro_otter_setup_open: false,
+            micro_otter_security_mode: MicroOtterGuiSecurityMode::Password,
+            micro_otter_setup_username: "micro-otter".into(),
+            micro_otter_setup_password: String::new(),
+            micro_otter_setup_show_password: false,
+            micro_otter_setup_ca_file: String::new(),
+            micro_otter_summary: None,
+            micro_otter_status: "Not initialized. Click Setup Micro-Otter to initialize.".into(),
+            micro_otter_running: false,
+            micro_otter_busy: false,
+            micro_otter_stop_tx: None,
+            micro_otter_rx: None,
             ack_authorized: false,
             interfaces,
             log_text: format!("{}\n", format_log_line("OTserver Otter GUI ready.")),
@@ -840,6 +885,339 @@ impl GuiApp {
             ui.label(&self.controller_status);
         });
     }
+
+    fn refresh_micro_otter_summary(&mut self) {
+        let paths = internal_micro_otter::resolve_internal_paths(None);
+        let summary = internal_micro_otter::inspect_installation(&paths);
+        if summary.initialized {
+            let mode = summary
+                .auth_mode
+                .map(|m| format!("{m:?}"))
+                .unwrap_or_else(|| "Unknown".into());
+            self.micro_otter_status = if self.micro_otter_running {
+                format!(
+                    "Running on port {} (auth: {mode}).",
+                    summary.port.unwrap_or(7984)
+                )
+            } else {
+                format!(
+                    "Initialized (stopped, port {}, auth: {mode}).",
+                    summary.port.unwrap_or(7984)
+                )
+            };
+        } else {
+            self.micro_otter_status =
+                "Not initialized. Click Setup Micro-Otter to initialize.".into();
+        }
+        self.micro_otter_summary = Some(summary);
+    }
+
+    fn open_micro_otter_setup(&mut self) {
+        self.micro_otter_security_mode = MicroOtterGuiSecurityMode::Password;
+        if self.micro_otter_setup_username.trim().is_empty() {
+            self.micro_otter_setup_username = "micro-otter".into();
+        }
+        self.micro_otter_setup_open = true;
+    }
+
+    fn run_micro_otter_init(&mut self, auto_start: bool) {
+        if self.micro_otter_busy {
+            return;
+        }
+        let security = match self.micro_otter_security_mode {
+            MicroOtterGuiSecurityMode::Password => {
+                let password = self.micro_otter_setup_password.trim().to_string();
+                if password.is_empty() {
+                    self.micro_otter_status =
+                        "Enter or generate a password before initializing.".into();
+                    return;
+                }
+                let username = self.micro_otter_setup_username.trim().to_string();
+                micro_otter::InitSecurity::Password {
+                    password,
+                    username: (!username.is_empty()).then_some(username),
+                    password_file: None,
+                }
+            }
+            MicroOtterGuiSecurityMode::MtlsPq => {
+                let ca_path = self.micro_otter_setup_ca_file.trim();
+                if ca_path.is_empty() {
+                    self.micro_otter_status =
+                        "Select a client CA certificate (PEM) file for Mutual PQ-TLS.".into();
+                    return;
+                }
+                micro_otter::InitSecurity::MtlsPq {
+                    client_ca_file: PathBuf::from(ca_path),
+                }
+            }
+            MicroOtterGuiSecurityMode::None => micro_otter::InitSecurity::None,
+        };
+
+        self.micro_otter_setup_password.clear();
+        self.micro_otter_setup_open = false;
+        self.micro_otter_busy = true;
+        self.micro_otter_status = "Initializing Micro-Otter...".into();
+        let (tx, rx) = mpsc::channel();
+        self.micro_otter_rx = Some(rx);
+        std::thread::spawn(move || {
+            let paths = internal_micro_otter::resolve_internal_paths(None);
+            let msg = match internal_micro_otter::init_internal(&paths, security) {
+                Ok(_) => {
+                    let summary = internal_micro_otter::inspect_installation(&paths);
+                    MicroOtterGuiMessage::Initialized {
+                        summary,
+                        auto_start,
+                    }
+                }
+                Err(error) => MicroOtterGuiMessage::Error(format!("Micro-Otter init failed: {error}")),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn start_internal_micro_otter(&mut self) {
+        if self.micro_otter_busy || self.micro_otter_running {
+            return;
+        }
+        if !self
+            .micro_otter_summary
+            .as_ref()
+            .is_some_and(|summary| summary.initialized)
+        {
+            self.open_micro_otter_setup();
+            return;
+        }
+        self.micro_otter_busy = true;
+        self.micro_otter_status = "Starting embedded Micro-Otter agent...".into();
+        let (tx, rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        self.micro_otter_rx = Some(rx);
+        self.micro_otter_stop_tx = Some(stop_tx);
+        std::thread::spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(_) => {
+                    let _ = tx.send(MicroOtterGuiMessage::Error(
+                        "Could not start async runtime for Micro-Otter.".into(),
+                    ));
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let paths = internal_micro_otter::resolve_internal_paths(None);
+                let mut runtime = internal_micro_otter::InternalMicroOtterRuntime::new(paths);
+                match runtime.start_from_disk().await {
+                    Ok(status) => {
+                        let _ = tx.send(MicroOtterGuiMessage::Started(status));
+                        let _ = stop_rx.await;
+                        runtime.stop().await;
+                        let _ = tx.send(MicroOtterGuiMessage::Stopped);
+                    }
+                    Err(error) => {
+                        let _ = tx.send(MicroOtterGuiMessage::Error(format!(
+                            "Could not start Micro-Otter: {error}"
+                        )));
+                    }
+                }
+            });
+        });
+    }
+
+    fn stop_internal_micro_otter(&mut self) {
+        if let Some(stop_tx) = self.micro_otter_stop_tx.take() {
+            self.micro_otter_busy = true;
+            self.micro_otter_status = "Stopping embedded Micro-Otter agent...".into();
+            let _ = stop_tx.send(());
+        }
+    }
+
+    fn micro_otter_controls(&mut self, ui: &mut egui::Ui) {
+        if self.micro_otter_summary.is_none() {
+            self.refresh_micro_otter_summary();
+        }
+        ui.group(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.heading("Micro-Otter Agent (Internal)");
+            ui.small(
+                "Run OTserver Micro-Otter directly inside Otter over mandatory Post-Quantum TLS 1.3.",
+            );
+            if let Some(summary) = &self.micro_otter_summary
+                && summary.initialized
+            {
+                if let Some(fp) = &summary.fingerprint {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Certificate SHA-256:");
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(fp).monospace().small())
+                                .selectable(true),
+                        );
+                    });
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                let setup_label = if self
+                    .micro_otter_summary
+                    .as_ref()
+                    .is_some_and(|s| s.initialized)
+                {
+                    "Configure / Re-initialize Micro-Otter..."
+                } else {
+                    "Setup Micro-Otter..."
+                };
+                if ui
+                    .add_enabled(
+                        !self.micro_otter_busy && !self.micro_otter_running,
+                        egui::Button::new(setup_label),
+                    )
+                    .clicked()
+                {
+                    self.open_micro_otter_setup();
+                }
+                if self.micro_otter_running {
+                    if ui
+                        .add_enabled(!self.micro_otter_busy, egui::Button::new("Stop Agent"))
+                        .clicked()
+                    {
+                        self.stop_internal_micro_otter();
+                    }
+                } else if ui
+                    .add_enabled(!self.micro_otter_busy, egui::Button::new("Start Agent"))
+                    .clicked()
+                {
+                    self.start_internal_micro_otter();
+                }
+            });
+            if self.micro_otter_busy {
+                ui.spinner();
+            }
+            ui.label(&self.micro_otter_status);
+        });
+    }
+
+    fn micro_otter_setup_popup(&mut self, ctx: &egui::Context) {
+        if !self.micro_otter_setup_open {
+            return;
+        }
+        let mut open = self.micro_otter_setup_open;
+        let mut init_requested: Option<bool> = None;
+        let mut cancel_clicked = false;
+        egui::Window::new("Micro-Otter Setup")
+            .id(egui::Id::new("micro-otter-setup-popup"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    "Initialize OTserver Micro-Otter (configuration, persistent agent UUID, and ML-DSA-65 TLS certificate). Choose the client authentication mode:",
+                );
+                ui.add_space(6.0);
+
+                ui.radio_value(
+                    &mut self.micro_otter_security_mode,
+                    MicroOtterGuiSecurityMode::Password,
+                    "Password (Recommended, Default) — HTTP Basic over PQ-TLS 1.3",
+                );
+                ui.radio_value(
+                    &mut self.micro_otter_security_mode,
+                    MicroOtterGuiSecurityMode::MtlsPq,
+                    "Mutual PQ-TLS (mTLS) — ML-DSA-65 client certificate",
+                );
+                ui.radio_value(
+                    &mut self.micro_otter_security_mode,
+                    MicroOtterGuiSecurityMode::None,
+                    "None (Low Security — not recommended)",
+                );
+                ui.add_space(8.0);
+
+                match self.micro_otter_security_mode {
+                    MicroOtterGuiSecurityMode::Password => {
+                        text_row(
+                            ui,
+                            "Username:",
+                            egui::TextEdit::singleline(&mut self.micro_otter_setup_username)
+                                .hint_text("micro-otter"),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Password:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.micro_otter_setup_password)
+                                    .password(!self.micro_otter_setup_show_password),
+                            );
+                            if ui.button("Generate").clicked() {
+                                self.micro_otter_setup_password =
+                                    micro_otter::app::generate_high_entropy_password();
+                                self.micro_otter_setup_show_password = true;
+                            }
+                        });
+                        ui.checkbox(&mut self.micro_otter_setup_show_password, "Show password");
+                        ui.small(
+                            "The password is written to a restricted (0600) password file in the Micro-Otter data directory.",
+                        );
+                    }
+                    MicroOtterGuiSecurityMode::MtlsPq => {
+                        ui.horizontal(|ui| {
+                            ui.label("Client CA PEM:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.micro_otter_setup_ca_file)
+                                    .hint_text("/path/to/client-ca.pem"),
+                            );
+                            if ui.button("Browse...").clicked()
+                                && let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("PEM certificate", &["pem", "crt", "cer"])
+                                    .pick_file()
+                            {
+                                self.micro_otter_setup_ca_file =
+                                    path.to_string_lossy().into_owned();
+                            }
+                        });
+                    }
+                    MicroOtterGuiSecurityMode::None => {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            "Warning: Without authentication, any client in allowed_networks can read host inventory. Password or Mutual PQ-TLS is recommended.",
+                        );
+                    }
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let can_submit = match self.micro_otter_security_mode {
+                        MicroOtterGuiSecurityMode::Password => {
+                            !self.micro_otter_setup_password.trim().is_empty()
+                        }
+                        MicroOtterGuiSecurityMode::MtlsPq => {
+                            !self.micro_otter_setup_ca_file.trim().is_empty()
+                        }
+                        MicroOtterGuiSecurityMode::None => true,
+                    };
+                    if ui
+                        .add_enabled(can_submit, egui::Button::new("Initialize"))
+                        .clicked()
+                    {
+                        init_requested = Some(false);
+                    }
+                    if ui
+                        .add_enabled(can_submit, egui::Button::new("Initialize & Start"))
+                        .clicked()
+                    {
+                        init_requested = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.micro_otter_setup_password.clear();
+                        cancel_clicked = true;
+                    }
+                });
+            });
+        self.micro_otter_setup_open = open && !cancel_clicked;
+        if let Some(auto_start) = init_requested {
+            self.run_micro_otter_init(auto_start);
+        }
+    }
 }
 
 impl GuiApp {
@@ -909,7 +1287,73 @@ impl GuiApp {
             }
         }
 
-        if self.is_scanning || self.controller_rx.is_some() {
+        let mut micro_otter_messages = Vec::new();
+        let mut micro_otter_disconnected = false;
+        if let Some(rx) = &self.micro_otter_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(msg) => micro_otter_messages.push(msg),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        micro_otter_disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if micro_otter_disconnected {
+            self.micro_otter_rx = None;
+            self.micro_otter_busy = false;
+        }
+        for msg in micro_otter_messages {
+            match msg {
+                MicroOtterGuiMessage::Initialized {
+                    summary,
+                    auto_start,
+                } => {
+                    self.micro_otter_busy = false;
+                    self.micro_otter_rx = None;
+                    let mode = summary
+                        .auth_mode
+                        .map(|m| format!("{m:?}"))
+                        .unwrap_or_else(|| "Unknown".into());
+                    self.micro_otter_status = format!(
+                        "Initialized successfully (port {}, auth: {mode}).",
+                        summary.port.unwrap_or(7984)
+                    );
+                    self.micro_otter_summary = Some(summary);
+                    if auto_start {
+                        self.start_internal_micro_otter();
+                    }
+                }
+                MicroOtterGuiMessage::Started(status) => {
+                    self.micro_otter_busy = false;
+                    self.micro_otter_running = true;
+                    self.micro_otter_status = format!(
+                        "Running on port {} (auth: {}).",
+                        status.port.unwrap_or(7984),
+                        status.auth_mode.as_deref().unwrap_or("unknown")
+                    );
+                    self.refresh_micro_otter_summary();
+                }
+                MicroOtterGuiMessage::Stopped => {
+                    self.micro_otter_busy = false;
+                    self.micro_otter_running = false;
+                    self.micro_otter_rx = None;
+                    self.micro_otter_stop_tx = None;
+                    self.refresh_micro_otter_summary();
+                }
+                MicroOtterGuiMessage::Error(error) => {
+                    self.micro_otter_busy = false;
+                    self.micro_otter_running = false;
+                    self.micro_otter_rx = None;
+                    self.micro_otter_stop_tx = None;
+                    self.micro_otter_status = error;
+                }
+            }
+        }
+
+        if self.is_scanning || self.controller_rx.is_some() || self.micro_otter_busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
@@ -1177,7 +1621,7 @@ impl GuiApp {
                         }
                     });
 
-                    ui.label("Enabled protocols:");
+                    ui.label("Protocols (enabled by default; toggle off to disable):");
                     let mut protocol_changed = false;
                     ui.add_enabled_ui(!self.is_scanning, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -1186,9 +1630,6 @@ impl GuiApp {
                                 ("PROFINET DCP", &mut self.profinet_enabled),
                                 ("PROFINET PNIO EPM", &mut self.pn_epm_enabled),
                                 ("IO-Link devices", &mut self.io_link_enabled),
-                                ("Allow DCP source", &mut self.allow_dcp_source),
-                                ("Self-report", &mut self.self_report),
-                                ("Micro-Otter", &mut self.micro_otter),
                                 ("S7", &mut self.s7_enabled),
                                 ("EtherNet/IP", &mut self.enip_enabled),
                                 ("BACnet", &mut self.bacnet_enabled),
@@ -1210,8 +1651,21 @@ impl GuiApp {
                                 protocol_changed |= ui.toggle_value(enabled, label).changed();
                             }
                         });
+                        ui.add_space(6.0);
+                        ui.label("Activate features (disabled by default):");
+                        ui.horizontal_wrapped(|ui| {
+                            for (label, enabled) in [
+                                ("Allow PROFINET DCP source", &mut self.allow_dcp_source),
+                                ("Self-report (scanner host)", &mut self.self_report),
+                                ("Micro-Otter (remote agents)", &mut self.micro_otter),
+                            ] {
+                                protocol_changed |= ui.toggle_value(enabled, label).changed();
+                            }
+                        });
                     });
-                    ui.small("Highlighted protocols are enabled. All protocols are enabled by default.");
+                    ui.small(
+                        "Protocols above are active by default; optional features below must be explicitly activated.",
+                    );
                     if protocol_changed {
                         self.save_config();
                     }
@@ -1504,8 +1958,13 @@ impl GuiApp {
                 ui.add_space(8.0);
                 self.controller_controls(ui);
 
+                ui.add_space(8.0);
+                self.micro_otter_controls(ui);
+
                 });
         });
+
+        self.micro_otter_setup_popup(ctx);
 
         if self.asset_window_open {
             let assets = self.assets.clone();
@@ -3225,5 +3684,24 @@ mod tests {
         assert_eq!(icon.width, 256);
         assert_eq!(icon.height, 256);
         assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
+
+    #[test]
+    fn micro_otter_setup_defaults_to_password_security() {
+        let mut app = GuiApp::new(ScannerConfigs::Single(Box::new(ScannerConfig::default())));
+        assert_eq!(
+            app.micro_otter_security_mode,
+            super::MicroOtterGuiSecurityMode::Password
+        );
+        assert!(!app.micro_otter_setup_open);
+
+        app.micro_otter_security_mode = super::MicroOtterGuiSecurityMode::None;
+        app.open_micro_otter_setup();
+        assert!(app.micro_otter_setup_open);
+        assert_eq!(
+            app.micro_otter_security_mode,
+            super::MicroOtterGuiSecurityMode::Password
+        );
+        assert_eq!(app.micro_otter_setup_username, "micro-otter");
     }
 }
