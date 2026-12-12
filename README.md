@@ -2,15 +2,15 @@
 
 # OTserver Otter
 
-### Read-only OT discovery for the [OTserver inventory](https://github.com/ruveydac/OTserver)
+### Read-only OT discovery for the [OTserver inventory](https://github.com/OTserverOtter/OTserver)
 
 Native ARP · PROFINET DCP · S7 · EtherNet/IP · BACnet · FINS · Beckhoff ADS · Fox · DNP3 · IEC 61850 · Modbus TCP · NetBIOS · SMB · RPC · HTTP/HTTPS · OPC UA · SNMP · LLDP · CDP
 
 [![Website](https://img.shields.io/badge/otserver.org-111111?logo=firefoxbrowser&logoColor=white)](https://otserver.org)
-[![codecov](https://codecov.io/gh/ruveydac/OTserver-otter/graph/badge.svg)](https://codecov.io/gh/ruveydac/OTserver-otter)
+[![codecov](https://codecov.io/gh/OTserverOtter/OTserver-otter/graph/badge.svg)](https://codecov.io/gh/OTserverOtter/OTserver-otter)
 [![Rust](https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/Windows_%7C_Linux-0078D6?logo=windows&logoColor=white)](#quick-start)
-[![OTserver](https://img.shields.io/badge/OTserver-Next.js-000000?logo=javascript&logoColor=white)](https://github.com/ruveydac/OTserver)
+[![OTserver](https://img.shields.io/badge/OTserver-Next.js-000000?logo=javascript&logoColor=white)](https://github.com/OTserverOtter/OTserver)
 [![AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENCE.md)
 
 [Quick start](#quick-start) · [Protocols](#what-it-discovers) · [Configuration](#configuration-and-managed-scans) · [Development](#development)
@@ -48,7 +48,7 @@ Optional diagnosis and port records that a device does not expose are informatio
 ## Quick start
 
 Download the build for your platform from the
-[releases page](https://github.com/ruveydac/otserver-otter/releases) and extract it.
+[releases page](https://github.com/OTserverOtter/OTserver-otter/releases) and extract it.
 Use `doctor` to check your setup and `interfaces` to find the adapter name and MAC address.
 
 ### Linux

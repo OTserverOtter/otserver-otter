@@ -37,7 +37,7 @@ jobs:
       - name: Checkout OTserver management
         uses: actions/checkout@v6
         with:
-          repository: ruveydac/OTserver
+          repository: OTserverOtter/OTserver
           ref: ${{ env.MANAGEMENT_REF }}
           path: management
           persist-credentials: false
