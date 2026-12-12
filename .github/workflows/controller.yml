@@ -48,6 +48,7 @@ jobs:
         with:
           path: management/otserver-otter
           fetch-depth: 0
+          submodules: recursive
           persist-credentials: false
       - uses: pnpm/action-setup@v6
         with:

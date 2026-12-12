@@ -392,7 +392,9 @@ fn scanner_report_bounds_adapter_and_address_inventory() {
     assert!(report.os_version.len() <= 256);
     assert_eq!(json["osVersion"].as_str(), Some(report.os_version.as_str()));
     assert!(
-        report.capabilities.contains(&"self-report-v1"),
+        report.capabilities.contains(&"self-report-v1")
+            && report.capabilities.contains(&"self-report-v2")
+            && report.capabilities.contains(&"micro-otter-v1"),
         "{:?}",
         report.capabilities
     );
@@ -960,7 +962,17 @@ fn configuration_maps_profile_options_and_separate_credentials() {
     job.configuration["adsSourceNetId"] = json!("192.0.2.2.1.1");
     job.configuration["adsTargetNetIds"] = json!({"192.0.2.10": "10.0.0.10.1.1"});
     job.configuration["adsPorts"] = json!([851, 801]);
-    job.credentials = json!({"snmp":[{"version":"3","username":"inventory"}],"opcuaCredentials":[{"username":"reader","password":"secret"}]});
+    job.configuration["microOtter"] = json!(true);
+    job.configuration["microOtterPort"] = json!(7984);
+    job.configuration["microOtterAuthMode"] = json!("password");
+    job.configuration["microOtterTargets"] = json!(["192.0.2.10"]);
+    job.configuration["microOtterTimeoutSeconds"] = json!(15);
+    job.configuration["microOtterPinnedFingerprints"] = json!({"192.0.2.10": "aa".repeat(32)});
+    job.credentials = json!({
+        "snmp":[{"version":"3","username":"inventory"}],
+        "opcuaCredentials":[{"username":"reader","password":"secret"}],
+        "microOtterCredentials":[{"authMode":"password","username":"otter","password":"micro-password-123"}]
+    });
     let config = mapped_config(&job, &api, &scanner()).unwrap();
     let options = resolve_scan(ScanArgs::default(), config, None).unwrap();
     assert!(
@@ -988,6 +1000,29 @@ fn configuration_maps_profile_options_and_separate_credentials() {
     );
     assert_eq!(options.ads.ams_ports, [851, 801]);
     assert_eq!(options.snmp[0].username.as_deref(), Some("inventory"));
+    assert!(options.micro_otter.enabled);
+    assert_eq!(options.micro_otter.port, 7984);
+    assert_eq!(
+        options.micro_otter.auth_mode,
+        Some(otserver_otter::micro_otter::AuthMode::Password)
+    );
+    assert_eq!(options.micro_otter.targets, vec!["192.0.2.10"]);
+    assert_eq!(options.micro_otter.timeout_seconds, 15);
+    assert_eq!(options.micro_otter.credentials.len(), 1);
+
+    // Fail-closed: enabling microOtter without trust config is rejected.
+    let mut missing_trust = assignment(&api);
+    missing_trust.configuration["microOtter"] = json!(true);
+    assert!(mapped_config(&missing_trust, &api, &scanner()).is_err());
+
+    // Fail-closed: microOtterCredentials smuggled in configuration without credentials blob is ignored/rejected.
+    let mut smuggled = assignment(&api);
+    smuggled.configuration["microOtter"] = json!(true);
+    smuggled.configuration["microOtterAuthMode"] = json!("password");
+    smuggled.configuration["microOtterPinnedFingerprints"] = json!({"*": "aa".repeat(32)});
+    smuggled.configuration["microOtterCredentials"] =
+        json!([{"authMode":"password","password":"smuggled-password"}]);
+    assert!(mapped_config(&smuggled, &api, &scanner()).is_err());
 
     let mut standalone_modbus = assignment(&api);
     standalone_modbus.configuration["noModbusTcp"] = json!(true);

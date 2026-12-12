@@ -154,7 +154,7 @@ struct ScannerReport {
     build_target: &'static str,
     os_version: String,
     binary_digest: String,
-    capabilities: [&'static str; 5],
+    capabilities: [&'static str; 7],
     interfaces: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     computer_name: Option<String>,
@@ -277,6 +277,8 @@ fn scanner_report() -> Result<ScannerReport, Error> {
             "update-v1",
             "passive-v1",
             "self-report-v1",
+            "self-report-v2",
+            "micro-otter-v1",
         ],
         interfaces,
         computer_name,
@@ -1514,6 +1516,13 @@ fn mapped_config(
         "adsSourceNetId",
         "adsTargetNetIds",
         "adsPorts",
+        "microOtter",
+        "microOtterPort",
+        "microOtterAuthMode",
+        "microOtterTargets",
+        "microOtterTimeoutSeconds",
+        "microOtterCaPem",
+        "microOtterPinnedFingerprints",
     ];
     if configuration
         .keys()
@@ -1606,7 +1615,14 @@ fn mapped_config(
         "Managed protocol credentials must be an object.",
     ))?;
     if credentials.keys().any(|key| {
-        !["snmp", "opcuaCredentials", "opcuaUsername", "opcuaPassword"].contains(&key.as_str())
+        ![
+            "snmp",
+            "opcuaCredentials",
+            "opcuaUsername",
+            "opcuaPassword",
+            "microOtterCredentials",
+        ]
+        .contains(&key.as_str())
     }) {
         return Err(Error::Local(
             "Managed protocol credentials contain an unsupported credential option.",
@@ -1615,12 +1631,20 @@ fn mapped_config(
     let secrets: ScannerConfig = serde_json::from_value(assignment.credentials.clone())
         .map_err(|_| Error::Local("Managed protocol credentials have invalid field types."))?;
     for (key, value) in credentials {
-        if matches!(key.as_str(), "snmp" | "opcuaCredentials") {
+        if matches!(
+            key.as_str(),
+            "snmp" | "opcuaCredentials" | "microOtterCredentials"
+        ) {
+            let max_entries = if key == "microOtterCredentials" {
+                otserver_otter::micro_otter::MAX_CREDENTIALS
+            } else {
+                32
+            };
             let entries: Vec<&Value> = match value {
                 Value::Array(entries) => entries.iter().collect(),
                 entry => vec![entry],
             };
-            if entries.len() > 32
+            if entries.len() > max_entries
                 || entries.iter().any(|entry| {
                     entry.as_object().is_none_or(|fields| {
                         fields
@@ -1630,7 +1654,7 @@ fn mapped_config(
                 })
             {
                 return Err(Error::Local(
-                    "Managed SNMP or OPC UA credentials contain invalid entries or exceed their size limits.",
+                    "Managed SNMP, OPC UA, or Micro-Otter credentials contain invalid entries or exceed their size limits.",
                 ));
             }
         } else if !bounded_secret(key, value) {
@@ -1643,6 +1667,33 @@ fn mapped_config(
     config.opcua_credentials = secrets.opcua_credentials;
     config.opcua_username = secrets.opcua_username;
     config.opcua_password = secrets.opcua_password;
+    config.micro_otter_credentials = secrets.micro_otter_credentials;
+    let micro_otter_settings = otserver_otter::micro_otter::ProbeSettings {
+        enabled: config.micro_otter.unwrap_or(false),
+        port: config
+            .micro_otter_port
+            .unwrap_or(otserver_otter::micro_otter::DEFAULT_PORT),
+        auth_mode: config.micro_otter_auth_mode,
+        targets: config.micro_otter_targets.clone().unwrap_or_default(),
+        timeout_seconds: config
+            .micro_otter_timeout_seconds
+            .unwrap_or(otserver_otter::micro_otter::DEFAULT_TIMEOUT_SECONDS),
+        ca_pem: config.micro_otter_ca_pem.clone(),
+        pinned_fingerprints: config
+            .micro_otter_pinned_fingerprints
+            .clone()
+            .unwrap_or_default(),
+        credentials: config
+            .micro_otter_credentials
+            .as_ref()
+            .map(otserver_otter::micro_otter::Credentials::to_vec)
+            .unwrap_or_default(),
+    };
+    micro_otter_settings.validate().map_err(|_| {
+        Error::Local(
+            "Managed Micro-Otter settings or credentials are invalid. Check trust anchors (CA PEM or pinned fingerprints), port, timeout, targets, and authentication mode.",
+        )
+    })?;
     if let Some(settings) = &config.snmp {
         let settings = settings.to_vec();
         if settings.len() > 32
@@ -1663,14 +1714,15 @@ fn mapped_config(
 }
 
 fn bounded_secret(key: &str, value: &Value) -> bool {
-    value.as_str().is_some_and(|value| {
-        value.len()
-            <= if key.to_ascii_lowercase().contains("password") {
-                4096
-            } else {
-                512
-            }
-    })
+    let lower = key.to_ascii_lowercase();
+    let limit = if lower.contains("pem") {
+        otserver_otter::micro_otter::MAX_PEM_BYTES
+    } else if lower.contains("password") {
+        4096
+    } else {
+        512
+    };
+    value.as_str().is_some_and(|value| value.len() <= limit)
 }
 
 fn scan_options(mut config: ScannerConfig, output: PathBuf) -> Result<ScanOptions, Error> {

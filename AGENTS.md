@@ -296,9 +296,25 @@ Managed Modbus TCP disablement requires scanner version 0.20.0 or newer; managem
 `--disable-pn-epm` and `disablePnEpm` independently disable PROFINET PNIO EPM/record reads while
 leaving DCP enabled; the GUI exposes a matching toggle.
 `--self-report`, `selfReport`, and the GUI toggle are disabled by default; when enabled, Otter
-collects local host OS, SMBIOS/DMI hardware, hypervisor, timezone, and adapter facts as a
-`self-report` observation without `raw.serialClaim` or credentials. Managed `selfReport: true`
-requires the `self-report-v1` capability; management omits `selfReport: false`.
+collects full local host inventory (`identity`, `hardware`, `os`, `network`, `software`, `security`)
+via the embedded `micro-otter` submodule library and exports a `self-report` observation with
+normalized `fields`, backward-compatible `raw` summary keys, and the canonical Micro-Otter
+`inventory-v1` document in `raw.microOtterInventory` (without `raw.serialClaim` or credentials).
+Managed `selfReport: true` requires the `self-report-v1` capability; Otter also advertises
+`self-report-v2` to signal the embedded `raw.microOtterInventory` document. Management omits
+`selfReport: false`.
+
+`--micro-otter`, `microOtter`, and the GUI toggle are disabled by default; when enabled, Otter
+queries remote Micro-Otter agents over mandatory Post-Quantum TLS 1.3 (`X25519MLKEM768` +
+`ML-DSA-65`, `GET /api/v1/all`, default TCP 7984) with `none`, `password` (HTTP Basic), or
+`mtls_pq` authentication. Server trust is strictly fail-closed and requires `microOtterCaPem` or
+`microOtterPinnedFingerprints` (mapping IPv4 or `"*"` to 64-hex SHA-256 leaf fingerprints). Optional
+`microOtterPort`, `microOtterAuthMode`, `microOtterTargets`, and `microOtterTimeoutSeconds` configure
+scope and transport; `microOtterCredentials` (encrypted in managed scans, never exported or logged)
+supplies `password` or `mtls_pq` credentials. Every response is validated against
+`micro-otter/contracts/inventory-v1.schema.json`, recursively sanitized for secret-like keys, and
+exported as a `micro-otter` observation without `raw.serialClaim`. Managed Micro-Otter options
+require the `micro-otter-v1` capability; management omits `microOtter: false`.
 
 ADS discovery uses `adsTargetNetIds` to map target IPv4 strings to their six-octet AMS NetIDs when
 UDP ServerInfo is unavailable, `adsSourceNetId` to override the scanner NetID derived from the local

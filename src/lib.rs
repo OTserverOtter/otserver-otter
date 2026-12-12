@@ -4,6 +4,7 @@ pub mod cdp;
 pub mod contract;
 pub mod discovery;
 pub mod lldp;
+pub mod micro_otter;
 pub(crate) mod neighbor_cache;
 pub mod passive;
 pub mod profinet;

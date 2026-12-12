@@ -96,6 +96,7 @@ pub enum Source {
     Https,
     Iec61850,
     Lldp,
+    MicroOtter,
     ModbusTcp,
     Netbios,
     NiagaraFox,
@@ -122,6 +123,7 @@ impl Source {
             Self::Https => "https",
             Self::Iec61850 => "iec61850",
             Self::Lldp => "lldp",
+            Self::MicroOtter => "micro-otter",
             Self::ModbusTcp => "modbus-tcp",
             Self::Netbios => "netbios",
             Self::NiagaraFox => "niagara-fox",
@@ -328,18 +330,62 @@ pub fn validate(scan: &ScanExport) -> Result<(), String> {
     validate_json(&value)
 }
 
+pub fn validate_micro_otter_inventory_json(value: &Value) -> Result<(), String> {
+    micro_otter::validate_inventory_value(value).map_err(|error| {
+        format!("Embedded microOtterInventory does not match inventory-v1.schema.json: {error}")
+    })
+}
+
 pub fn validate_json(value: &Value) -> Result<(), String> {
-    let schema: Value =
-        serde_json::from_str(include_str!("../contracts/otserver-scan-v2.schema.json"))
-            .map_err(|error| format!("Invalid canonical scan schema: {error}"))?;
-    let validator = jsonschema::draft202012::options()
-        .should_validate_formats(true)
-        .build(&schema)
-        .map_err(|error| format!("Invalid canonical scan schema: {error}"))?;
+    static SCAN_VALIDATOR: std::sync::OnceLock<Result<jsonschema::Validator, String>> =
+        std::sync::OnceLock::new();
+    let validator = SCAN_VALIDATOR
+        .get_or_init(|| {
+            let schema: Value =
+                serde_json::from_str(include_str!("../contracts/otserver-scan-v2.schema.json"))
+                    .map_err(|error| format!("Invalid canonical scan schema: {error}"))?;
+            jsonschema::draft202012::options()
+                .should_validate_formats(true)
+                .build(&schema)
+                .map_err(|error| format!("Invalid canonical scan schema: {error}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
     validator
         .validate(value)
         .map_err(|error| format!("Scan export does not match the canonical schema: {error}"))?;
+    validate_embedded_micro_otter_inventories(value)?;
     reject_secrets(value, "")
+}
+
+fn validate_embedded_micro_otter_inventories(value: &Value) -> Result<(), String> {
+    if let Some(devices) = value.get("devices").and_then(Value::as_array) {
+        for device in devices {
+            if let Some(observations) = device.get("observations").and_then(Value::as_array) {
+                for observation in observations {
+                    if let Some(inventory) = observation
+                        .get("raw")
+                        .and_then(Value::as_object)
+                        .and_then(|raw| raw.get("microOtterInventory"))
+                    {
+                        validate_micro_otter_inventory_json(inventory)?;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(unresolved) = value.get("unresolved").and_then(Value::as_array) {
+        for observation in unresolved {
+            if let Some(inventory) = observation
+                .get("raw")
+                .and_then(Value::as_object)
+                .and_then(|raw| raw.get("microOtterInventory"))
+            {
+                validate_micro_otter_inventory_json(inventory)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn reject_secrets(value: &Value, path: &str) -> Result<(), String> {
@@ -640,6 +686,59 @@ mod tests {
     }
 
     #[test]
+    fn micro_otter_observation_and_embedded_inventory_validate_against_schemas() {
+        let mut scan = export(vec![]);
+        let valid_inventory = json!({
+            "schema": "micro-otter.inventory",
+            "schema_version": 1,
+            "agent": {
+                "version": "0.1.0",
+                "id": "550e8400-e29b-41d4-a716-446655440000"
+            },
+            "identity": {
+                "hostname": "plant-host-01"
+            },
+            "status": {
+                "identity": "ok"
+            }
+        });
+        scan.unresolved.push(Observation {
+            source: Source::MicroOtter,
+            fields: BTreeMap::from([("hostname".into(), json!("plant-host-01"))]),
+            raw: json!({
+                "observationId": "550e8400-e29b-41d4-a716-446655440001",
+                "subject": { "kind": "endpoint", "ipAddress": "192.0.2.10" },
+                "microOtterInventory": valid_inventory
+            }),
+            ..observation()
+        });
+        validate(&scan).unwrap();
+        let value = serde_json::to_value(&scan).unwrap();
+        let source = &value["unresolved"][0]["source"];
+        assert_eq!(source, "micro-otter");
+        let schema: Value =
+            serde_json::from_str(include_str!("../contracts/otserver-scan-v2.schema.json"))
+                .unwrap();
+        assert!(
+            schema["$defs"]["observation"]["properties"]["source"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(source)
+        );
+        let restored: ScanExport = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.unresolved[0].source, Source::MicroOtter);
+
+        // Invalid embedded inventory (unknown top-level property rejected by inventory-v1.schema.json)
+        let mut invalid_scan = scan.clone();
+        invalid_scan.unresolved[0].raw["microOtterInventory"]["unexpectedField"] = json!(true);
+        let err = validate(&invalid_scan).unwrap_err();
+        assert!(
+            err.contains("inventory-v1.schema.json"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn labels_all_sources_and_discards_invalid_merge_identities() {
         let labels = [
             Source::Arp,
@@ -649,6 +748,7 @@ mod tests {
             Source::EthernetIp,
             Source::Iec61850,
             Source::Lldp,
+            Source::MicroOtter,
             Source::ModbusTcp,
             Source::Netbios,
             Source::NiagaraFox,
@@ -665,11 +765,12 @@ mod tests {
         assert_eq!(labels[0], "arp");
         assert_eq!(labels[2], "dnp3");
         assert_eq!(labels[3], "cdp");
-        assert_eq!(labels[7], "modbus-tcp");
-        assert_eq!(labels[8], "netbios");
-        assert_eq!(labels[11], "opc-ua");
-        assert_eq!(labels[15], "self-report");
-        assert_eq!(labels[17], "unknown");
+        assert_eq!(labels[7], "micro-otter");
+        assert_eq!(labels[8], "modbus-tcp");
+        assert_eq!(labels[9], "netbios");
+        assert_eq!(labels[12], "opc-ua");
+        assert_eq!(labels[16], "self-report");
+        assert_eq!(labels[18], "unknown");
         let devices = merge_devices(vec![
             Device {
                 mac_address: "invalid".into(),

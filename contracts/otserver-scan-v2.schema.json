@@ -108,6 +108,7 @@
             "https",
             "iec61850",
             "lldp",
+            "micro-otter",
             "modbus-tcp",
             "netbios",
             "niagara-fox",
@@ -195,7 +196,26 @@
               "type": "array",
               "items": { "$ref": "#/$defs/physicalEntity" }
             },
-            "pnioRecords": { "type": "array", "items": { "$ref": "#/$defs/pnioRecord" } }
+            "pnioRecords": { "type": "array", "items": { "$ref": "#/$defs/pnioRecord" } },
+            "microOtterInventory": {
+              "$comment": "Canonical Micro-Otter inventory-v1 document. Single source of truth is micro-otter/contracts/inventory-v1.schema.json.",
+              "type": "object",
+              "required": ["schema", "schema_version", "agent"],
+              "properties": {
+                "schema": { "const": "micro-otter.inventory" },
+                "schema_version": { "const": 1 },
+                "agent": {
+                  "type": "object",
+                  "required": ["version", "id"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "version": { "type": "string", "minLength": 1 },
+                    "id": { "type": "string", "format": "uuid" }
+                  }
+                }
+              },
+              "additionalProperties": true
+            }
           }
         },
         { "type": ["array", "string", "number", "boolean", "null"] }

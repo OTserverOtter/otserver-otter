@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          submodules: recursive
       - name: Verify stable release tag on main
         run: |
           [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
@@ -40,6 +41,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          submodules: recursive
       - run: cargo build --locked --release
       - run: ./target/release/otserver-otter --version
       - run: tar czf otserver-otter-linux-x86_64.tar.gz -C target/release otserver-otter
@@ -58,6 +60,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          submodules: recursive
       - run: cargo build --locked --release --no-default-features
       - run: ./target/release/otserver-otter --version
       - run: tar czf otserver-otter-linux-aarch64.tar.gz -C target/release otserver-otter
@@ -75,6 +78,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          submodules: recursive
       - run: cargo test --locked
         timeout-minutes: 15
       - run: cargo build --locked --release
@@ -95,6 +99,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          submodules: recursive
           persist-credentials: false
       - name: Build release signer before accessing the signing secret
         run: cargo build --locked --no-default-features --example sign-update

@@ -1,0 +1,2315 @@
+//! Micro-Otter host inventory projection and mandatory Post-Quantum TLS 1.3 discovery client.
+//!
+//! Shared by both local scanner host self-reporting (`source: "self-report"`) and active remote
+//! Micro-Otter endpoint queries (`source: "micro-otter"` over PQ-TLS 1.3 `GET /api/v1/all`).
+//! Every embedded `raw.microOtterInventory` payload is validated directly against the canonical
+//! `micro-otter/contracts/inventory-v1.schema.json` schema and sanitized to ensure no secret-like
+//! object keys leak into Otter scan exports.
+
+use crate::contract::{
+    Device, NetworkInterface, Observation, Port, Source, mac_bytes, normalize_mac,
+    validate_micro_otter_inventory_json,
+};
+use crate::discovery::expand_targets;
+use crate::profinet::CaptureInterface;
+use crate::protocols::ProbeStatus;
+use micro_otter::client::{
+    ClientAuth, ClientError, ClientTrustPolicy, DEFAULT_CLIENT_PORT, FetchOutcome,
+    MicroOtterClient, MicroOtterClientConfig,
+};
+use micro_otter::inventory::{
+    InventoryDocument, NetworkInterface as MicroNetworkInterface, OsFamily,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
+use std::str::FromStr;
+use std::time::Duration;
+use uuid::Uuid;
+
+pub const DEFAULT_PORT: u16 = DEFAULT_CLIENT_PORT;
+pub const DEFAULT_TIMEOUT_SECONDS: u64 = 10;
+pub const MAX_TIMEOUT_SECONDS: u64 = 120;
+pub const MAX_CREDENTIALS: usize = 8;
+pub const MAX_PEM_BYTES: usize = 65_536;
+pub const MAX_USERNAME_BYTES: usize = 512;
+pub const MAX_PASSWORD_BYTES: usize = 4_096;
+pub const MAX_PINNED_FINGERPRINTS: usize = 1_024;
+pub const MAX_TARGETS: usize = 1_024;
+const DEFAULT_USERNAME: &str = "otter";
+const MAX_TEXT_LEN: usize = 256;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    #[default]
+    None,
+    Password,
+    MtlsPq,
+}
+
+impl AuthMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Password => "password",
+            Self::MtlsPq => "mtls_pq",
+        }
+    }
+}
+
+impl fmt::Display for AuthMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AuthMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "password" => Ok(Self::Password),
+            "mtls_pq" | "mtls-pq" => Ok(Self::MtlsPq),
+            other => Err(format!(
+                "Invalid Micro-Otter auth mode {other:?}. Expected none, password, or mtls_pq."
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Credential {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<AuthMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_cert_pem: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_key_pem: Option<String>,
+}
+
+impl fmt::Debug for Credential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MicroOtterCredential")
+            .field("auth_mode", &self.auth_mode)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "client_cert_pem_len",
+                &self.client_cert_pem.as_ref().map(String::len),
+            )
+            .field(
+                "client_key_pem",
+                &self.client_key_pem.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+pub type Credentials = crate::OneOrMany<Credential>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeSettings {
+    pub enabled: bool,
+    pub port: u16,
+    pub auth_mode: Option<AuthMode>,
+    pub targets: Vec<String>,
+    pub timeout_seconds: u64,
+    pub ca_pem: Option<String>,
+    pub pinned_fingerprints: BTreeMap<String, String>,
+    pub credentials: Vec<Credential>,
+}
+
+impl Default for ProbeSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_PORT,
+            auth_mode: None,
+            targets: Vec::new(),
+            timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
+            ca_pem: None,
+            pinned_fingerprints: BTreeMap::new(),
+            credentials: Vec::new(),
+        }
+    }
+}
+
+impl ProbeSettings {
+    /// Returns all configured secret values (passwords and client private keys) for export leak checks.
+    pub fn secret_values(&self) -> Vec<String> {
+        let mut secrets = Vec::new();
+        for cred in &self.credentials {
+            if let Some(password) = cred.password.as_deref().filter(|v| !v.is_empty()) {
+                secrets.push(password.to_owned());
+            }
+            if let Some(key) = cred.client_key_pem.as_deref().filter(|v| !v.is_empty()) {
+                secrets.push(key.to_owned());
+            }
+        }
+        secrets
+    }
+
+    pub fn has_trust_config(&self) -> bool {
+        self.ca_pem
+            .as_deref()
+            .is_some_and(|pem| !pem.trim().is_empty())
+            || !self.pinned_fingerprints.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        validate_settings(self)
+    }
+}
+
+pub fn validate_fingerprint(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(
+            "Micro-Otter pinned SHA-256 fingerprint must be 64 hexadecimal characters (optional ':' separators)."
+                .into(),
+        );
+    }
+    let mut hex = String::with_capacity(64);
+    for ch in trimmed.chars() {
+        if ch == ':' {
+            continue;
+        }
+        if !ch.is_ascii_hexdigit() {
+            return Err(
+                "Micro-Otter pinned SHA-256 fingerprint contains non-hexadecimal characters."
+                    .into(),
+            );
+        }
+        hex.push(ch.to_ascii_lowercase());
+    }
+    if hex.len() != 64 {
+        return Err(
+            "Micro-Otter pinned SHA-256 fingerprint must contain exactly 64 hexadecimal characters."
+                .into(),
+        );
+    }
+    Ok(hex)
+}
+
+pub fn validate_pem(label: &str, pem: &str, expected_marker: &str) -> Result<(), String> {
+    let trimmed = pem.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} must not be empty."));
+    }
+    if pem.len() > MAX_PEM_BYTES {
+        return Err(format!("{label} exceeds the {MAX_PEM_BYTES}-byte limit."));
+    }
+    if pem.contains('\0') {
+        return Err(format!("{label} must not contain NUL bytes."));
+    }
+    if !trimmed.contains(expected_marker) {
+        return Err(format!("{label} must be PEM-encoded ({expected_marker})."));
+    }
+    Ok(())
+}
+
+pub fn validate_pinned_fingerprints(map: &BTreeMap<String, String>) -> Result<(), String> {
+    if map.len() > MAX_PINNED_FINGERPRINTS {
+        return Err(format!(
+            "Micro-Otter pinned fingerprint map exceeds the {MAX_PINNED_FINGERPRINTS}-entry limit."
+        ));
+    }
+    for (target, fingerprint) in map {
+        if target != "*" && target.parse::<Ipv4Addr>().is_err() {
+            return Err(format!(
+                "Invalid Micro-Otter pinned fingerprint key {target:?}. Expected an IPv4 address or \"*\"."
+            ));
+        }
+        validate_fingerprint(fingerprint)?;
+    }
+    Ok(())
+}
+
+pub fn resolve_credential_mode(
+    cred: &Credential,
+    explicit_mode: Option<AuthMode>,
+) -> Result<AuthMode, String> {
+    let inferred = if cred.client_cert_pem.is_some() || cred.client_key_pem.is_some() {
+        AuthMode::MtlsPq
+    } else if cred.password.is_some() || cred.username.is_some() {
+        AuthMode::Password
+    } else {
+        AuthMode::None
+    };
+
+    let mode = cred.auth_mode.or(explicit_mode).unwrap_or(inferred);
+
+    if let Some(explicit) = explicit_mode
+        && let Some(cred_mode) = cred.auth_mode
+        && cred_mode != explicit
+    {
+        return Err(format!(
+            "Micro-Otter credential authMode {cred_mode} does not match configured microOtterAuthMode {explicit}."
+        ));
+    }
+    Ok(mode)
+}
+
+pub fn validate_credential(
+    cred: &Credential,
+    explicit_mode: Option<AuthMode>,
+) -> Result<AuthMode, String> {
+    if let Some(username) = cred.username.as_deref()
+        && (username.len() > MAX_USERNAME_BYTES
+            || username.contains(':')
+            || username.chars().any(char::is_control))
+    {
+        return Err(
+            "Micro-Otter username must be at most 512 printable characters and must not contain ':'."
+                .into(),
+        );
+    }
+    if let Some(password) = cred.password.as_deref()
+        && (password.len() > MAX_PASSWORD_BYTES || password.contains('\0'))
+    {
+        return Err(format!(
+            "Micro-Otter password must be at most {MAX_PASSWORD_BYTES} bytes without NUL bytes."
+        ));
+    }
+    if let Some(cert) = cred.client_cert_pem.as_deref() {
+        validate_pem(
+            "Micro-Otter client certificate PEM",
+            cert,
+            "-----BEGIN CERTIFICATE-----",
+        )?;
+    }
+    if let Some(key) = cred.client_key_pem.as_deref() {
+        validate_pem(
+            "Micro-Otter client private key PEM",
+            key,
+            "-----BEGIN PRIVATE KEY-----",
+        )?;
+    }
+
+    let mode = resolve_credential_mode(cred, explicit_mode)?;
+    match mode {
+        AuthMode::None => Ok(AuthMode::None),
+        AuthMode::Password => {
+            if cred.password.as_deref().is_none_or(str::is_empty) {
+                return Err(
+                    "Micro-Otter password authentication requires a non-empty password.".into(),
+                );
+            }
+            Ok(AuthMode::Password)
+        }
+        AuthMode::MtlsPq => {
+            if cred.client_cert_pem.is_none() || cred.client_key_pem.is_none() {
+                return Err(
+                    "Micro-Otter mtls_pq authentication requires both clientCertPem and clientKeyPem."
+                        .into(),
+                );
+            }
+            Ok(AuthMode::MtlsPq)
+        }
+    }
+}
+
+pub fn validate_settings(settings: &ProbeSettings) -> Result<(), String> {
+    if settings.port == 0 {
+        return Err("Micro-Otter port must be between 1 and 65535.".into());
+    }
+    if settings.timeout_seconds == 0 || settings.timeout_seconds > MAX_TIMEOUT_SECONDS {
+        return Err(format!(
+            "Micro-Otter timeout must be between 1 and {MAX_TIMEOUT_SECONDS} seconds."
+        ));
+    }
+    if settings.targets.len() > MAX_TARGETS || settings.targets.iter().any(|t| t.len() > 64) {
+        return Err(format!(
+            "Micro-Otter targets must contain at most {MAX_TARGETS} IPv4 addresses or CIDR ranges."
+        ));
+    }
+    if !settings.targets.is_empty() {
+        expand_targets(&settings.targets)?;
+    }
+    if let Some(ca_pem) = settings.ca_pem.as_deref() {
+        validate_pem(
+            "Micro-Otter CA bundle PEM",
+            ca_pem,
+            "-----BEGIN CERTIFICATE-----",
+        )?;
+    }
+    validate_pinned_fingerprints(&settings.pinned_fingerprints)?;
+    if settings.credentials.len() > MAX_CREDENTIALS {
+        return Err(format!(
+            "Micro-Otter credentials must contain at most {MAX_CREDENTIALS} entries."
+        ));
+    }
+    for cred in &settings.credentials {
+        validate_credential(cred, settings.auth_mode)?;
+    }
+
+    if settings.enabled {
+        if !settings.has_trust_config() {
+            return Err(
+                "Micro-Otter discovery requires fail-closed PQ-TLS trust: configure microOtterCaPem or microOtterPinnedFingerprints."
+                    .into(),
+            );
+        }
+        match settings.auth_mode {
+            Some(AuthMode::Password) => {
+                let has_password = settings.credentials.iter().any(|c| {
+                    resolve_credential_mode(c, settings.auth_mode) == Ok(AuthMode::Password)
+                });
+                if !has_password {
+                    return Err(
+                        "Micro-Otter authMode \"password\" requires at least one password credential in microOtterCredentials."
+                            .into(),
+                    );
+                }
+            }
+            Some(AuthMode::MtlsPq) => {
+                let has_mtls = settings.credentials.iter().any(|c| {
+                    resolve_credential_mode(c, settings.auth_mode) == Ok(AuthMode::MtlsPq)
+                });
+                if !has_mtls {
+                    return Err(
+                        "Micro-Otter authMode \"mtls_pq\" requires at least one clientCertPem/clientKeyPem credential in microOtterCredentials."
+                            .into(),
+                    );
+                }
+            }
+            Some(AuthMode::None) | None => {}
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the target IPv4 addresses to query for Micro-Otter.
+///
+/// When explicit `settings.targets` are configured, returns their expanded IPv4 addresses.
+/// Otherwise reuses the scan's resolved `probe_targets`.
+pub fn resolve_targets(
+    settings: &ProbeSettings,
+    probe_targets: &BTreeSet<Ipv4Addr>,
+) -> Result<BTreeSet<Ipv4Addr>, String> {
+    if settings.targets.is_empty() {
+        Ok(probe_targets.clone())
+    } else {
+        Ok(expand_targets(&settings.targets)?.into_iter().collect())
+    }
+}
+
+pub struct ProjectionContext<'a> {
+    pub source: Source,
+    pub observed_at: &'a str,
+    pub target_ip: Option<Ipv4Addr>,
+    pub known_mac: Option<&'a str>,
+    pub preferred_interface: Option<&'a str>,
+    pub fallback_source_mac: Option<&'a str>,
+    pub capture_interfaces: &'a [CaptureInterface],
+    pub local_time_zone: Option<&'a str>,
+    pub extra_raw: Map<String, Value>,
+    pub ports: Vec<Port>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProjectedInventory {
+    pub device: Option<Device>,
+    pub unresolved: Option<Observation>,
+    pub primary_mac: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Recursively removes object keys containing `community`, `password`, or `secret`
+/// (case-insensitive) from an inventory JSON tree to preserve Otter and OTserver's
+/// `rejectSecrets` export/import guardrails across `custom`, `overrides`, and open
+/// `security.*` sub-objects.
+pub fn sanitize_inventory_value(value: &mut Value) -> Vec<String> {
+    let mut removed = Vec::new();
+    sanitize_value_recursive(value, "", &mut removed);
+    removed
+}
+
+fn is_secret_like_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    ["community", "password", "secret"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn sanitize_value_recursive(value: &mut Value, path: &str, removed: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            let bad_keys: Vec<String> = map
+                .keys()
+                .filter(|key| is_secret_like_key(key))
+                .cloned()
+                .collect();
+            for key in bad_keys {
+                map.remove(&key);
+                removed.push(format!("{path}/{key}"));
+            }
+            for (key, child) in map.iter_mut() {
+                sanitize_value_recursive(child, &format!("{path}/{key}"), removed);
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter_mut().enumerate() {
+                sanitize_value_recursive(item, &format!("{path}/{index}"), removed);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Projects a Micro-Otter `InventoryDocument` into Otter's canonical `Device` / `Observation`
+/// structure, validating the embedded `raw.microOtterInventory` against
+/// `micro-otter/contracts/inventory-v1.schema.json`.
+pub fn project_inventory(
+    document: &InventoryDocument,
+    ctx: ProjectionContext<'_>,
+) -> Result<ProjectedInventory, String> {
+    let mut normalized = document.clone();
+    normalized.normalize();
+
+    let mut inventory_value = serde_json::to_value(&normalized)
+        .map_err(|error| format!("Failed to serialize Micro-Otter inventory document: {error}"))?;
+    let stripped_paths = sanitize_inventory_value(&mut inventory_value);
+    validate_micro_otter_inventory_json(&inventory_value)?;
+
+    let mut warnings = Vec::new();
+    if !stripped_paths.is_empty() {
+        warnings.push(format!(
+            "Stripped {} secret-like key(s) from embedded Micro-Otter inventory before export.",
+            stripped_paths.len()
+        ));
+    }
+
+    let raw_interfaces = normalized
+        .network
+        .as_ref()
+        .map(|net| net.interfaces.as_slice())
+        .unwrap_or(&[]);
+    let non_loopback: Vec<&MicroNetworkInterface> = raw_interfaces
+        .iter()
+        .filter(|iface| !is_loopback_interface(iface))
+        .collect();
+
+    let primary_iface = select_primary_interface(
+        &non_loopback,
+        ctx.preferred_interface,
+        ctx.target_ip,
+        ctx.known_mac,
+    );
+
+    let primary_mac = ctx
+        .known_mac
+        .and_then(valid_unicast_mac)
+        .or_else(|| {
+            primary_iface
+                .and_then(|iface| iface.mac.as_deref())
+                .and_then(valid_unicast_mac)
+        })
+        .or_else(|| ctx.fallback_source_mac.and_then(valid_unicast_mac))
+        .or_else(|| {
+            non_loopback
+                .iter()
+                .find_map(|iface| iface.mac.as_deref().and_then(valid_unicast_mac))
+        });
+
+    let (primary_ip, primary_netmask) =
+        resolve_primary_ipv4(primary_iface, &non_loopback, ctx.target_ip);
+    let primary_gateway = normalized
+        .network
+        .as_ref()
+        .and_then(|net| net.default_gateways.as_ref())
+        .and_then(|gws| {
+            gws.iter()
+                .find(|gw| gw.parse::<Ipv4Addr>().is_ok())
+                .cloned()
+        });
+    let adapter_vendor = primary_mac
+        .as_deref()
+        .and_then(|mac| oui_data::lookup(mac).map(|entry| entry.organization().to_owned()));
+
+    let mut fields = BTreeMap::new();
+    fields.insert("protocols".into(), json!([ctx.source.label()]));
+    fields.insert("status".into(), json!("online"));
+    fields.insert("lastSeen".into(), json!(ctx.observed_at));
+
+    if let Some(mac) = &primary_mac {
+        fields.insert("macAddress".into(), json!(mac));
+    }
+    if let Some(ip) = &primary_ip {
+        fields.insert("ipAddress".into(), json!(ip));
+    }
+    if let Some(mask) = &primary_netmask {
+        fields.insert("networkMask".into(), json!(mask));
+    }
+    if let Some(gateway) = &primary_gateway {
+        fields.insert("gatewayAddress".into(), json!(gateway));
+    }
+    if let Some(vendor) = &adapter_vendor {
+        insert_opt_field(&mut fields, "networkAdapterVendor", Some(vendor));
+    }
+
+    let hostname = normalized
+        .identity
+        .as_ref()
+        .and_then(|id| id.hostname.as_deref().or(id.fqdn.as_deref()))
+        .and_then(clean_text);
+    if let Some(name) = &hostname {
+        fields.insert("name".into(), json!(name));
+        fields.insert("hostname".into(), json!(name));
+    }
+
+    if let Some(summary) = host_summary(&normalized) {
+        fields.insert("description".into(), json!(summary));
+    }
+
+    if let Some(identity) = &normalized.identity {
+        insert_opt_field(&mut fields, "vendor", identity.manufacturer.as_deref());
+        insert_opt_field(&mut fields, "model", identity.model.as_deref());
+        insert_opt_field(&mut fields, "partNumber", identity.sku.as_deref());
+        insert_opt_field(
+            &mut fields,
+            "serialNumber",
+            identity.serial_number.as_deref(),
+        );
+        insert_opt_field(&mut fields, "hypervisor", identity.hypervisor.as_deref());
+    }
+
+    if let Some(bios_ver) = normalized
+        .hardware
+        .as_ref()
+        .and_then(|hw| hw.bios.as_ref())
+        .and_then(|bios| bios.version.as_deref())
+    {
+        insert_opt_field(&mut fields, "firmwareVersion", Some(bios_ver));
+    }
+
+    if let Some(os) = &normalized.os {
+        let os_name = os
+            .name
+            .as_deref()
+            .or(os.distribution.as_deref())
+            .or(os.family.map(|f| match f {
+                OsFamily::Windows => "Windows",
+                OsFamily::Linux => "Linux",
+            }))
+            .and_then(clean_text);
+        if let Some(name) = os_name {
+            fields.insert("operatingSystem".into(), json!(name));
+            fields.insert("osAccuracy".into(), json!(100));
+        }
+        let os_ver = format_os_version(os);
+        insert_opt_field(&mut fields, "operatingSystemVersion", os_ver.as_deref());
+        let os_vendor = infer_os_vendor(os);
+        insert_opt_field(&mut fields, "operatingSystemVendor", os_vendor.as_deref());
+    }
+
+    insert_opt_field(&mut fields, "localTimeZone", ctx.local_time_zone);
+
+    let mut raw = Map::new();
+    raw.insert("observationId".into(), json!(Uuid::new_v4().to_string()));
+    if let Some(mac) = &primary_mac {
+        raw.insert(
+            "subject".into(),
+            json!({ "kind": "device", "macAddress": mac }),
+        );
+    } else if let Some(ip) = &primary_ip {
+        raw.insert(
+            "subject".into(),
+            json!({ "kind": "endpoint", "ipAddress": ip }),
+        );
+    }
+
+    // Preserve self-report-v1 top-level raw summary fields for backward compatibility.
+    if ctx.source == Source::SelfReport {
+        let arch = normalized
+            .os
+            .as_ref()
+            .and_then(|os| os.architecture.as_deref())
+            .or_else(|| {
+                normalized
+                    .hardware
+                    .as_ref()
+                    .and_then(|hw| hw.cpu.as_ref())
+                    .and_then(|cpu| cpu.architecture.as_deref())
+            })
+            .unwrap_or(std::env::consts::ARCH);
+        raw.insert("architecture".into(), json!(arch));
+        raw.insert("adapterCount".into(), json!(non_loopback.len()));
+        if let Some(identity) = &normalized.identity {
+            insert_opt_raw(&mut raw, "fqdn", identity.fqdn.as_deref());
+            insert_opt_raw(&mut raw, "productUuid", identity.smbios_uuid.as_deref());
+        }
+        if let Some(os) = &normalized.os {
+            insert_opt_raw(&mut raw, "kernelVersion", os.kernel_version.as_deref());
+        }
+        if let Some(hw) = &normalized.hardware {
+            if let Some(cpu) = &hw.cpu {
+                insert_opt_raw(&mut raw, "cpuModel", cpu.model.as_deref());
+            }
+            if let Some(bios) = &hw.bios {
+                insert_opt_raw(&mut raw, "biosVendor", bios.manufacturer.as_deref());
+                insert_opt_raw(&mut raw, "biosDate", bios.release_date.as_deref());
+            }
+            if let Some(board) = &hw.motherboard {
+                insert_opt_raw(&mut raw, "boardVendor", board.manufacturer.as_deref());
+                insert_opt_raw(&mut raw, "boardName", board.model.as_deref());
+            }
+        }
+    }
+
+    for (key, value) in ctx.extra_raw {
+        // Never allow serialClaim to be injected into self-report or micro-otter observations.
+        if key != "serialClaim" {
+            raw.insert(key, value);
+        }
+    }
+
+    raw.insert("microOtterInventory".into(), inventory_value);
+
+    let observation = Observation {
+        source: ctx.source,
+        observed_at: ctx.observed_at.to_owned(),
+        ip_address: primary_ip.clone(),
+        mac_address: primary_mac.clone(),
+        fields,
+        raw: Value::Object(raw),
+        warnings: warnings.clone(),
+    };
+
+    let Some(mac_address) = primary_mac.clone() else {
+        let mut unresolved_warnings = warnings;
+        unresolved_warnings.push(format!(
+            "{} could not determine a non-loopback unicast MAC address; recorded host observation as unresolved.",
+            ctx.source.label()
+        ));
+        return Ok(ProjectedInventory {
+            device: None,
+            unresolved: Some(observation),
+            primary_mac: None,
+            warnings: unresolved_warnings,
+        });
+    };
+
+    let mut mac_addresses = BTreeSet::new();
+    mac_addresses.insert(mac_address.clone());
+    for iface in &non_loopback {
+        if let Some(mac) = iface.mac.as_deref().and_then(valid_unicast_mac) {
+            mac_addresses.insert(mac);
+        }
+    }
+
+    let mut ip_addresses = BTreeSet::new();
+    if let Some(ip) = &primary_ip {
+        ip_addresses.insert(ip.clone());
+    }
+    for iface in &non_loopback {
+        for addr in &iface.addresses {
+            if let Ok(parsed) = addr.ip.parse::<IpAddr>()
+                && !parsed.is_loopback()
+            {
+                ip_addresses.insert(parsed.to_string());
+            }
+        }
+    }
+
+    let interfaces = non_loopback
+        .iter()
+        .map(|iface| {
+            micro_iface_to_otter_interface(iface, ctx.source.label(), ctx.capture_interfaces)
+        })
+        .collect();
+
+    Ok(ProjectedInventory {
+        device: Some(Device {
+            mac_address,
+            mac_addresses: mac_addresses.into_iter().collect(),
+            ip_addresses: ip_addresses.into_iter().collect(),
+            observations: vec![observation],
+            interfaces,
+            ports: ctx.ports,
+        }),
+        unresolved: None,
+        primary_mac,
+        warnings,
+    })
+}
+
+fn is_loopback_interface(iface: &MicroNetworkInterface) -> bool {
+    if iface
+        .interface_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("loopback"))
+    {
+        return true;
+    }
+    if iface.name.eq_ignore_ascii_case("lo") || iface.name.starts_with("lo:") {
+        return true;
+    }
+    if !iface.addresses.is_empty()
+        && iface
+            .addresses
+            .iter()
+            .all(|addr| addr.ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+    {
+        return true;
+    }
+    false
+}
+
+fn select_primary_interface<'a>(
+    non_loopback: &[&'a MicroNetworkInterface],
+    preferred_interface: Option<&str>,
+    target_ip: Option<Ipv4Addr>,
+    known_mac: Option<&str>,
+) -> Option<&'a MicroNetworkInterface> {
+    if let Some(target) = target_ip {
+        let target_str = target.to_string();
+        if let Some(found) = non_loopback
+            .iter()
+            .find(|iface| iface.addresses.iter().any(|addr| addr.ip == target_str))
+        {
+            return Some(*found);
+        }
+    }
+    if let Some(preferred) = preferred_interface.filter(|name| !name.is_empty())
+        && let Some(found) = non_loopback.iter().find(|iface| iface.name == preferred)
+    {
+        return Some(*found);
+    }
+    if let Some(known) = known_mac.and_then(normalize_mac)
+        && let Some(found) = non_loopback.iter().find(|iface| {
+            iface.mac.as_deref().and_then(normalize_mac).as_deref() == Some(known.as_str())
+        })
+    {
+        return Some(*found);
+    }
+    non_loopback
+        .iter()
+        .copied()
+        .find(|iface| {
+            iface.status.as_deref() == Some("up")
+                && iface.mac.as_deref().and_then(valid_unicast_mac).is_some()
+                && first_ipv4(iface).is_some()
+        })
+        .or_else(|| {
+            non_loopback
+                .iter()
+                .copied()
+                .find(|iface| iface.mac.as_deref().and_then(valid_unicast_mac).is_some())
+        })
+        .or_else(|| non_loopback.first().copied())
+}
+
+fn resolve_primary_ipv4(
+    primary: Option<&MicroNetworkInterface>,
+    non_loopback: &[&MicroNetworkInterface],
+    target_ip: Option<Ipv4Addr>,
+) -> (Option<String>, Option<String>) {
+    if let Some(target) = target_ip {
+        let target_str = target.to_string();
+        let mask = primary
+            .into_iter()
+            .chain(non_loopback.iter().copied())
+            .flat_map(|iface| iface.addresses.iter())
+            .find(|addr| addr.ip == target_str)
+            .and_then(|addr| prefix_len_to_netmask(addr.prefix));
+        return (Some(target_str), mask);
+    }
+    if let Some((ip, mask)) = primary.and_then(first_ipv4) {
+        return (Some(ip), mask);
+    }
+    for iface in non_loopback {
+        if let Some((ip, mask)) = first_ipv4(iface) {
+            return (Some(ip), mask);
+        }
+    }
+    (None, None)
+}
+
+fn first_ipv4(iface: &MicroNetworkInterface) -> Option<(String, Option<String>)> {
+    iface.addresses.iter().find_map(|addr| {
+        let ip = addr.ip.parse::<Ipv4Addr>().ok()?;
+        (!ip.is_loopback()).then(|| (ip.to_string(), prefix_len_to_netmask(addr.prefix)))
+    })
+}
+
+fn micro_iface_to_otter_interface(
+    iface: &MicroNetworkInterface,
+    source_label: &str,
+    capture_interfaces: &[CaptureInterface],
+) -> NetworkInterface {
+    let normalized_mac = iface.mac.as_deref().and_then(normalize_mac);
+    let mut ip_addresses = Vec::new();
+    let mut seen_ips = BTreeSet::new();
+    let mut ipv4_netmask = None;
+    for addr in &iface.addresses {
+        if let Ok(ip) = addr.ip.parse::<IpAddr>()
+            && !ip.is_loopback()
+        {
+            if let IpAddr::V4(_) = ip
+                && ipv4_netmask.is_none()
+            {
+                ipv4_netmask = prefix_len_to_netmask(addr.prefix);
+            }
+            let text = ip.to_string();
+            if seen_ips.insert(text.clone()) {
+                ip_addresses.push(text);
+            }
+        }
+    }
+
+    let matched_capture = capture_interfaces.iter().find(|cap| {
+        cap.name == iface.name
+            || normalized_mac
+                .as_deref()
+                .is_some_and(|mac| crate::profinet::interface_mac(cap).as_deref() == Some(mac))
+    });
+
+    let mut raw = Map::new();
+    if let Some(iface_type) = &iface.interface_type {
+        raw.insert("type".into(), json!(iface_type));
+    }
+    if let Some(is_virtual) = iface.is_virtual {
+        raw.insert("virtual".into(), json!(is_virtual));
+    }
+    if let Some(vlan_id) = iface.vlan_id {
+        raw.insert("vlanId".into(), json!(vlan_id));
+    }
+    if let Some(mac) = &normalized_mac
+        && let Some(entry) = oui_data::lookup(mac)
+    {
+        raw.insert("ouiVendor".into(), json!(entry.organization()));
+    }
+    if let Some(mask) = ipv4_netmask {
+        raw.insert("networkMask".into(), json!(mask));
+    }
+    if let Some(cap) = matched_capture
+        && !cap.friendly_name.is_empty()
+        && cap.friendly_name != iface.name
+    {
+        raw.insert("friendlyName".into(), json!(cap.friendly_name));
+    }
+
+    let description = iface
+        .description
+        .as_deref()
+        .and_then(clean_text)
+        .or_else(|| {
+            matched_capture
+                .filter(|cap| !cap.description.is_empty() && cap.description != iface.name)
+                .map(|cap| cap.description.clone())
+        });
+
+    NetworkInterface {
+        key: format!("{source_label}:{}", iface.name),
+        source: source_label.to_owned(),
+        name: Some(iface.name.clone()),
+        description,
+        mac_address: normalized_mac,
+        ip_addresses,
+        admin_status: None,
+        oper_status: iface.status.clone(),
+        speed: iface.speed_mbps.map(|mbps| mbps.saturating_mul(1_000_000)),
+        mtu: None,
+        raw: if raw.is_empty() {
+            Value::Null
+        } else {
+            Value::Object(raw)
+        },
+    }
+}
+
+pub(crate) fn valid_unicast_mac(value: &str) -> Option<String> {
+    let normalized = normalize_mac(value)?;
+    let bytes = mac_bytes(&normalized)?;
+    if bytes == [0; 6] || bytes == [0xFF; 6] || (bytes[0] & 1) != 0 {
+        return None;
+    }
+    Some(normalized)
+}
+
+fn prefix_len_to_netmask(prefix: u8) -> Option<String> {
+    if prefix > 32 {
+        return None;
+    }
+    let mask = if prefix == 0 {
+        0_u32
+    } else {
+        !0_u32 << (32 - prefix)
+    };
+    Some(Ipv4Addr::from(mask).to_string())
+}
+
+fn format_os_version(os: &micro_otter::inventory::OsInfo) -> Option<String> {
+    let base = match (
+        os.version.as_deref(),
+        os.build.as_deref(),
+        os.revision.as_deref(),
+    ) {
+        (Some(ver), Some(build), Some(rev)) => Some(format!("{ver} (build {build}.{rev})")),
+        (Some(ver), Some(build), None) => Some(format!("{ver} (build {build})")),
+        (Some(ver), None, _) => Some(ver.to_owned()),
+        (None, Some(build), Some(rev)) => Some(format!("{build}.{rev}")),
+        (None, Some(build), None) => Some(build.to_owned()),
+        (None, None, Some(rev)) => Some(rev.to_owned()),
+        (None, None, None) => None,
+    };
+    let combined = match (base, os.kernel_version.as_deref()) {
+        (Some(ver), Some(kernel)) if !ver.contains(kernel) => {
+            Some(format!("{ver} (kernel {kernel})"))
+        }
+        (Some(ver), _) => Some(ver),
+        (None, Some(kernel)) => Some(format!("kernel {kernel}")),
+        (None, None) => None,
+    };
+    combined.as_deref().and_then(clean_text)
+}
+
+fn infer_os_vendor(os: &micro_otter::inventory::OsInfo) -> Option<String> {
+    if os.family == Some(OsFamily::Windows) {
+        return Some("Microsoft".into());
+    }
+    let haystack = [
+        os.distribution.as_deref().unwrap_or(""),
+        os.name.as_deref().unwrap_or(""),
+    ]
+    .join(" ")
+    .to_ascii_lowercase();
+    let vendor = if haystack.contains("ubuntu") {
+        "Canonical"
+    } else if haystack.contains("debian") || haystack.contains("raspbian") {
+        "Debian"
+    } else if haystack.contains("red hat")
+        || haystack.contains("rhel")
+        || haystack.contains("fedora")
+    {
+        "Red Hat"
+    } else if haystack.contains("suse") || haystack.contains("sles") {
+        "SUSE"
+    } else if haystack.contains("alpine") {
+        "Alpine Linux"
+    } else if haystack.contains("arch") {
+        "Arch Linux"
+    } else if haystack.contains("rocky") {
+        "Rocky Enterprise Software Foundation"
+    } else if haystack.contains("alma") {
+        "AlmaLinux OS Foundation"
+    } else {
+        return None;
+    };
+    Some(vendor.into())
+}
+
+fn host_summary(doc: &InventoryDocument) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(os_name) = doc
+        .os
+        .as_ref()
+        .and_then(|os| os.name.as_deref().or(os.distribution.as_deref()))
+        .and_then(clean_text)
+    {
+        parts.push(os_name);
+    }
+    if let Some(arch) = doc
+        .os
+        .as_ref()
+        .and_then(|os| os.architecture.as_deref())
+        .or_else(|| {
+            doc.hardware
+                .as_ref()
+                .and_then(|hw| hw.cpu.as_ref())
+                .and_then(|cpu| cpu.architecture.as_deref())
+        })
+        .and_then(clean_text)
+    {
+        parts.push(arch);
+    }
+    if let Some(hypervisor) = doc
+        .identity
+        .as_ref()
+        .and_then(|id| id.hypervisor.as_deref())
+        .and_then(clean_text)
+    {
+        parts.push(format!("({hypervisor})"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        parts.push("host".into());
+        clean_text(&parts.join(" "))
+    }
+}
+
+fn insert_opt_field(fields: &mut BTreeMap<String, Value>, key: &str, value: Option<&str>) {
+    if let Some(value) = value.and_then(clean_text) {
+        fields.insert(key.into(), json!(value));
+    }
+}
+
+fn insert_opt_raw(raw: &mut Map<String, Value>, key: &str, value: Option<&str>) {
+    if let Some(value) = value.and_then(clean_text) {
+        raw.insert(key.into(), json!(value));
+    }
+}
+
+fn clean_text(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control() || *ch == ' ')
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed.chars().take(MAX_TEXT_LEN).collect())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct QueryOutcome {
+    pub status: ProbeStatus,
+    pub endpoint: String,
+    pub timeout: String,
+    pub stage: &'static str,
+    pub detail: String,
+    pub device: Option<Device>,
+    pub unresolved: Option<Observation>,
+    pub primary_mac: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+fn resolve_trust_for_target(
+    target: Ipv4Addr,
+    settings: &ProbeSettings,
+) -> Option<(&'static str, ClientTrustPolicy)> {
+    let ip_key = target.to_string();
+    if let Some(pin) = settings
+        .pinned_fingerprints
+        .get(&ip_key)
+        .or_else(|| settings.pinned_fingerprints.get("*"))
+    {
+        return Some((
+            "pin",
+            ClientTrustPolicy::PinnedFingerprint {
+                sha256_hex: pin.clone(),
+            },
+        ));
+    }
+    if let Some(ca_pem) = settings
+        .ca_pem
+        .as_deref()
+        .filter(|pem| !pem.trim().is_empty())
+    {
+        return Some((
+            "ca",
+            ClientTrustPolicy::CaBundlePem(ca_pem.as_bytes().to_vec()),
+        ));
+    }
+    None
+}
+
+fn resolve_auth_attempts(settings: &ProbeSettings) -> Result<Vec<(AuthMode, ClientAuth)>, String> {
+    let mut attempts = Vec::new();
+    match settings.auth_mode {
+        Some(AuthMode::None) => {
+            attempts.push((AuthMode::None, ClientAuth::None));
+        }
+        Some(AuthMode::Password) => {
+            for cred in &settings.credentials {
+                if resolve_credential_mode(cred, settings.auth_mode)? == AuthMode::Password {
+                    let password = cred
+                        .password
+                        .clone()
+                        .filter(|p| !p.is_empty())
+                        .ok_or("Micro-Otter password credential is missing password.")?;
+                    let username = cred
+                        .username
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                        .unwrap_or(DEFAULT_USERNAME)
+                        .to_owned();
+                    attempts.push((
+                        AuthMode::Password,
+                        ClientAuth::Password { username, password },
+                    ));
+                }
+            }
+            if attempts.is_empty() {
+                return Err(
+                    "Micro-Otter authMode \"password\" requires at least one configured password credential."
+                        .into(),
+                );
+            }
+        }
+        Some(AuthMode::MtlsPq) => {
+            for cred in &settings.credentials {
+                if resolve_credential_mode(cred, settings.auth_mode)? == AuthMode::MtlsPq {
+                    let cert_pem = cred
+                        .client_cert_pem
+                        .as_ref()
+                        .ok_or("Micro-Otter mtls_pq credential is missing clientCertPem.")?
+                        .as_bytes()
+                        .to_vec();
+                    let key_pem = cred
+                        .client_key_pem
+                        .as_ref()
+                        .ok_or("Micro-Otter mtls_pq credential is missing clientKeyPem.")?
+                        .as_bytes()
+                        .to_vec();
+                    attempts.push((AuthMode::MtlsPq, ClientAuth::MtlsPq { cert_pem, key_pem }));
+                }
+            }
+            if attempts.is_empty() {
+                return Err(
+                    "Micro-Otter authMode \"mtls_pq\" requires at least one configured clientCertPem/clientKeyPem credential."
+                        .into(),
+                );
+            }
+        }
+        None => {
+            if settings.credentials.is_empty() {
+                attempts.push((AuthMode::None, ClientAuth::None));
+            } else {
+                for cred in &settings.credentials {
+                    let mode = resolve_credential_mode(cred, None)?;
+                    match mode {
+                        AuthMode::None => attempts.push((AuthMode::None, ClientAuth::None)),
+                        AuthMode::Password => {
+                            let password =
+                                cred.password.clone().filter(|p| !p.is_empty()).ok_or(
+                                    "Micro-Otter password credential is missing password.",
+                                )?;
+                            let username = cred
+                                .username
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|u| !u.is_empty())
+                                .unwrap_or(DEFAULT_USERNAME)
+                                .to_owned();
+                            attempts.push((
+                                AuthMode::Password,
+                                ClientAuth::Password { username, password },
+                            ));
+                        }
+                        AuthMode::MtlsPq => {
+                            let cert_pem = cred
+                                .client_cert_pem
+                                .as_ref()
+                                .ok_or("Micro-Otter mtls_pq credential is missing clientCertPem.")?
+                                .as_bytes()
+                                .to_vec();
+                            let key_pem = cred
+                                .client_key_pem
+                                .as_ref()
+                                .ok_or("Micro-Otter mtls_pq credential is missing clientKeyPem.")?
+                                .as_bytes()
+                                .to_vec();
+                            attempts
+                                .push((AuthMode::MtlsPq, ClientAuth::MtlsPq { cert_pem, key_pem }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(attempts)
+}
+
+/// Queries a remote Micro-Otter agent over mandatory PQ-TLS 1.3 (`GET /api/v1/all`),
+/// validates the returned `inventory-v1` document, and projects it into an Otter observation.
+pub async fn query_target(
+    target: Ipv4Addr,
+    known_mac: Option<&str>,
+    settings: &ProbeSettings,
+) -> QueryOutcome {
+    let port = settings.port;
+    let endpoint_label = format!("tcp/{port} (https://{target}:{port}/api/v1/all)");
+    let timeout_secs = settings.timeout_seconds.clamp(1, MAX_TIMEOUT_SECONDS);
+    let connect_secs = timeout_secs.min(10);
+    let timeout_label = format!("connect {connect_secs}s; request {timeout_secs}s");
+
+    let Some((trust_mode, trust_policy)) = resolve_trust_for_target(target, settings) else {
+        return QueryOutcome {
+            status: ProbeStatus::Failure,
+            endpoint: endpoint_label,
+            timeout: timeout_label,
+            stage: "trust",
+            detail: "No Micro-Otter CA bundle or pinned fingerprint is configured for this target."
+                .into(),
+            device: None,
+            unresolved: None,
+            primary_mac: known_mac.and_then(valid_unicast_mac),
+            warnings: Vec::new(),
+        };
+    };
+
+    let attempts = match resolve_auth_attempts(settings) {
+        Ok(attempts) => attempts,
+        Err(detail) => {
+            return QueryOutcome {
+                status: ProbeStatus::Failure,
+                endpoint: endpoint_label,
+                timeout: timeout_label,
+                stage: "configure",
+                detail,
+                device: None,
+                unresolved: None,
+                primary_mac: known_mac.and_then(valid_unicast_mac),
+                warnings: Vec::new(),
+            };
+        }
+    };
+
+    let mut last_failure: Option<(&'static str, String)> = None;
+    let total_attempts = attempts.len();
+
+    for (index, (auth_mode, client_auth)) in attempts.into_iter().enumerate() {
+        crate::traffic::wait().await;
+        let mut config = MicroOtterClientConfig::new(
+            target.to_string(),
+            port,
+            trust_policy.clone(),
+            client_auth,
+        );
+        config.connect_timeout = Duration::from_secs(connect_secs);
+        config.request_timeout = Duration::from_secs(timeout_secs);
+        config.accept_gzip = true;
+        config.validate_schema = true;
+
+        let client = match MicroOtterClient::new(config) {
+            Ok(client) => client,
+            Err(error) => {
+                return QueryOutcome {
+                    status: ProbeStatus::Failure,
+                    endpoint: endpoint_label,
+                    timeout: timeout_label,
+                    stage: "configure",
+                    detail: sanitize_error_detail(&error.to_string()),
+                    device: None,
+                    unresolved: None,
+                    primary_mac: known_mac.and_then(valid_unicast_mac),
+                    warnings: Vec::new(),
+                };
+            }
+        };
+
+        match client.fetch_all(None, None).await {
+            Ok(FetchOutcome::Modified { data, etag }) => {
+                let observed_at = crate::now();
+                let endpoint_url = format!("https://{target}:{port}/api/v1/all");
+                let mut extra_raw = Map::new();
+                extra_raw.insert(
+                    "acquisition".into(),
+                    json!({
+                        "mechanism": "active-query",
+                        "messageRole": "response",
+                        "transportPeer": target,
+                    }),
+                );
+                extra_raw.insert(
+                    "listeners".into(),
+                    json!([{
+                        "address": target,
+                        "transport": "tcp",
+                        "port": port,
+                        "route": [],
+                    }]),
+                );
+                extra_raw.insert("endpoint".into(), json!(endpoint_url));
+                extra_raw.insert("port".into(), json!(port));
+                extra_raw.insert("authMode".into(), json!(auth_mode.as_str()));
+                extra_raw.insert("trustMode".into(), json!(trust_mode));
+                if let Some(etag) = etag.as_deref().and_then(clean_text) {
+                    extra_raw.insert("etag".into(), json!(etag));
+                }
+
+                let service_port = Port {
+                    key: format!("tcp:{port}"),
+                    source: Source::MicroOtter.label().into(),
+                    interface_key: None,
+                    port_id: Some(port.to_string()),
+                    description: Some("Micro-Otter PQ-TLS inventory API".into()),
+                    mac_address: None,
+                    vlans: Vec::new(),
+                    raw: json!({
+                        "transport": "tcp",
+                        "port": port,
+                        "scheme": "https",
+                        "path": "/api/v1/all",
+                    }),
+                };
+
+                match project_inventory(
+                    &data,
+                    ProjectionContext {
+                        source: Source::MicroOtter,
+                        observed_at: &observed_at,
+                        target_ip: Some(target),
+                        known_mac,
+                        preferred_interface: None,
+                        fallback_source_mac: None,
+                        capture_interfaces: &[],
+                        local_time_zone: None,
+                        extra_raw,
+                        ports: vec![service_port],
+                    },
+                ) {
+                    Ok(projected) => {
+                        return QueryOutcome {
+                            status: ProbeStatus::Success,
+                            endpoint: endpoint_label,
+                            timeout: timeout_label,
+                            stage: "inventory",
+                            detail: format!(
+                                "Collected Micro-Otter inventory-v1 document (auth={}, trust={}).",
+                                auth_mode.as_str(),
+                                trust_mode
+                            ),
+                            device: projected.device,
+                            unresolved: projected.unresolved,
+                            primary_mac: projected.primary_mac,
+                            warnings: projected.warnings,
+                        };
+                    }
+                    Err(error) => {
+                        return QueryOutcome {
+                            status: ProbeStatus::Failure,
+                            endpoint: endpoint_label,
+                            timeout: timeout_label,
+                            stage: "validate",
+                            detail: sanitize_error_detail(&error),
+                            device: None,
+                            unresolved: None,
+                            primary_mac: known_mac.and_then(valid_unicast_mac),
+                            warnings: Vec::new(),
+                        };
+                    }
+                }
+            }
+            Ok(FetchOutcome::NotModified { .. }) => {
+                return QueryOutcome {
+                    status: ProbeStatus::Failure,
+                    endpoint: endpoint_label,
+                    timeout: timeout_label,
+                    stage: "http",
+                    detail: "Micro-Otter returned unexpected HTTP 304 Not Modified without If-None-Match."
+                        .into(),
+                    device: None,
+                    unresolved: None,
+                    primary_mac: known_mac.and_then(valid_unicast_mac),
+                    warnings: Vec::new(),
+                };
+            }
+            Err(error) => {
+                if is_no_response_error(&error) {
+                    return QueryOutcome {
+                        status: ProbeStatus::NoResponse,
+                        endpoint: endpoint_label,
+                        timeout: timeout_label,
+                        stage: "connect",
+                        detail: sanitize_error_detail(&error.to_string()),
+                        device: None,
+                        unresolved: None,
+                        primary_mac: known_mac.and_then(valid_unicast_mac),
+                        warnings: Vec::new(),
+                    };
+                }
+                let (stage, detail, retryable) = classify_client_error(&error, auth_mode);
+                last_failure = Some((stage, detail));
+                if !retryable || index + 1 >= total_attempts {
+                    break;
+                }
+            }
+        }
+    }
+
+    let (stage, detail) = last_failure.unwrap_or((
+        "inventory",
+        "Micro-Otter query did not complete.".to_owned(),
+    ));
+    QueryOutcome {
+        status: ProbeStatus::Failure,
+        endpoint: endpoint_label,
+        timeout: timeout_label,
+        stage,
+        detail,
+        device: None,
+        unresolved: None,
+        primary_mac: known_mac.and_then(valid_unicast_mac),
+        warnings: Vec::new(),
+    }
+}
+
+fn is_no_response_error(error: &ClientError) -> bool {
+    match error {
+        ClientError::Timeout => true,
+        ClientError::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::HostUnreachable
+                | std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::AddrNotAvailable
+        ),
+        _ => false,
+    }
+}
+
+fn classify_client_error(error: &ClientError, auth_mode: AuthMode) -> (&'static str, String, bool) {
+    match error {
+        ClientError::Unauthorized => (
+            "authenticate",
+            "Micro-Otter rejected credentials (HTTP 401 Unauthorized).".into(),
+            auth_mode == AuthMode::Password,
+        ),
+        ClientError::RateLimited { retry_after_secs } => {
+            let detail = match retry_after_secs {
+                Some(secs) => format!(
+                    "Micro-Otter rate limited authentication attempts (HTTP 429; retry after {secs}s)."
+                ),
+                None => "Micro-Otter rate limited authentication attempts (HTTP 429).".into(),
+            };
+            ("authenticate", detail, false)
+        }
+        ClientError::Tls(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            let retryable = auth_mode == AuthMode::MtlsPq
+                && (lower.contains("certificate") || lower.contains("alert"));
+            (
+                "tls",
+                sanitize_error_detail(&format!("PQ-TLS 1.3 handshake failed: {msg}")),
+                retryable,
+            )
+        }
+        ClientError::Certificate(err) => (
+            "tls",
+            sanitize_error_detail(&format!("Certificate validation failed: {err}")),
+            false,
+        ),
+        ClientError::SchemaValidation(msg) => (
+            "validate",
+            sanitize_error_detail(&format!("Inventory v1 schema validation failed: {msg}")),
+            false,
+        ),
+        ClientError::Json(err) => (
+            "validate",
+            sanitize_error_detail(&format!("Invalid JSON payload from Micro-Otter: {err}")),
+            false,
+        ),
+        ClientError::UnexpectedStatus { status, .. } => (
+            "http",
+            format!("Micro-Otter returned unexpected HTTP status {status}."),
+            false,
+        ),
+        ClientError::ResponseTooLarge { limit } => (
+            "http",
+            format!("Micro-Otter response exceeded the {limit}-byte safety limit."),
+            false,
+        ),
+        ClientError::Decompression(msg) => (
+            "http",
+            sanitize_error_detail(&format!("Micro-Otter gzip decompression failed: {msg}")),
+            false,
+        ),
+        ClientError::Http(msg) => (
+            "http",
+            sanitize_error_detail(&format!("Micro-Otter HTTP error: {msg}")),
+            false,
+        ),
+        ClientError::InvalidConfig(msg) => ("configure", sanitize_error_detail(msg), false),
+        ClientError::Io(err) => (
+            "connect",
+            sanitize_error_detail(&format!("I/O error communicating with Micro-Otter: {err}")),
+            false,
+        ),
+        ClientError::Timeout => ("connect", "Micro-Otter request timed out.".into(), false),
+    }
+}
+
+fn sanitize_error_detail(raw: &str) -> String {
+    clean_text(raw).unwrap_or_else(|| "Micro-Otter request failed.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::{InterfaceRef, ScanExport, ScanInfo, ScannerInfo, validate};
+    use micro_otter::inventory::{
+        AgentInfo, BiosInfo, CollectorState, CpuInfo, DiskEncryptionInfo, DiskEncryptionVolume,
+        FirewallInfo, FirewallProfile, HardwareInfo, IdentityInfo, IpAddress, MotherboardInfo,
+        NetworkInfo, OsInfo, OverrideRecord, OverrideSourceKind, SecurityInfo,
+        SecuritySoftwareRecord, SoftwareRecord,
+    };
+
+    fn sample_inventory_document() -> InventoryDocument {
+        let mut doc = InventoryDocument::new(AgentInfo {
+            version: "0.1.0".into(),
+            id: Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap(),
+        });
+        doc.identity = Some(IdentityInfo {
+            hostname: Some("hmi-node-01".into()),
+            fqdn: Some("hmi-node-01.plant.local".into()),
+            manufacturer: Some("Siemens AG".into()),
+            model: Some("SIMATIC IPC627E".into()),
+            serial_number: Some("SN-IPC-99".into()),
+            smbios_uuid: Some("00112233-4455-6677-8899-aabbccddeeff".into()),
+            sku: Some("6ES7647-8BD30".into()),
+            hypervisor: Some("kvm".into()),
+            ..IdentityInfo::default()
+        });
+        doc.hardware = Some(HardwareInfo {
+            cpu: Some(CpuInfo {
+                manufacturer: Some("Intel".into()),
+                model: Some("Xeon E-2278GE".into()),
+                architecture: Some("x86_64".into()),
+                cores: Some(8),
+                threads: Some(16),
+            }),
+            memory_bytes: Some(16 * 1024 * 1024 * 1024),
+            motherboard: Some(MotherboardInfo {
+                manufacturer: Some("Siemens AG".into()),
+                model: Some("A5E123456".into()),
+                serial_number: None,
+            }),
+            bios: Some(BiosInfo {
+                manufacturer: Some("American Megatrends".into()),
+                version: Some("V24.01".into()),
+                release_date: Some("2026-01-15".into()),
+            }),
+            ..HardwareInfo::default()
+        });
+        doc.os = Some(OsInfo {
+            family: Some(OsFamily::Linux),
+            name: Some("Ubuntu 24.04.1 LTS".into()),
+            distribution: Some("ubuntu".into()),
+            version: Some("24.04".into()),
+            kernel_version: Some("6.8.0".into()),
+            architecture: Some("x86_64".into()),
+            ..OsInfo::default()
+        });
+        doc.network = Some(NetworkInfo {
+            interfaces: vec![
+                MicroNetworkInterface {
+                    name: "lo".into(),
+                    interface_type: Some("loopback".into()),
+                    addresses: vec![IpAddress {
+                        ip: "127.0.0.1".into(),
+                        prefix: 8,
+                    }],
+                    status: Some("up".into()),
+                    ..MicroNetworkInterface::default()
+                },
+                MicroNetworkInterface {
+                    name: "eth0".into(),
+                    description: Some("Intel I210".into()),
+                    interface_type: Some("ethernet".into()),
+                    mac: Some("00:1b:1b:01:02:03".into()),
+                    addresses: vec![IpAddress {
+                        ip: "192.168.10.25".into(),
+                        prefix: 24,
+                    }],
+                    status: Some("up".into()),
+                    is_virtual: Some(false),
+                    speed_mbps: Some(1000),
+                    vlan_id: Some(10),
+                },
+            ],
+            default_gateways: Some(vec!["192.168.10.1".into()]),
+            dns_servers: Some(vec!["192.168.10.53".into()]),
+        });
+        doc.software = Some(vec![SoftwareRecord {
+            name: "openssl".into(),
+            version: Some("3.0.13".into()),
+            manager: Some("dpkg".into()),
+            ..SoftwareRecord::default()
+        }]);
+        doc.security = Some(SecurityInfo {
+            secure_boot: Some(true),
+            firewall: Some(FirewallInfo {
+                enabled: Some(true),
+                status: Some("active".into()),
+                profiles: Some(vec![FirewallProfile {
+                    name: "default".into(),
+                    enabled: Some(true),
+                    status: Some("active".into()),
+                }]),
+            }),
+            disk_encryption: Some(DiskEncryptionInfo {
+                enabled: Some(true),
+                status: Some("encrypted".into()),
+                volumes: Some(vec![DiskEncryptionVolume {
+                    device: Some("/dev/nvme0n1p2".into()),
+                    mount_point: Some("/".into()),
+                    status: Some("encrypted".into()),
+                    method: Some("luks".into()),
+                }]),
+            }),
+            security_software: Some(vec![SecuritySoftwareRecord {
+                name: "ClamAV".into(),
+                enabled: Some(true),
+                ..SecuritySoftwareRecord::default()
+            }]),
+            ..SecurityInfo::default()
+        });
+        doc.status
+            .insert(micro_otter::InventorySection::Identity, CollectorState::Ok);
+        doc.status
+            .insert(micro_otter::InventorySection::Hardware, CollectorState::Ok);
+        doc.status
+            .insert(micro_otter::InventorySection::Os, CollectorState::Ok);
+        doc.status
+            .insert(micro_otter::InventorySection::Network, CollectorState::Ok);
+        doc.status
+            .insert(micro_otter::InventorySection::Software, CollectorState::Ok);
+        doc.status
+            .insert(micro_otter::InventorySection::Security, CollectorState::Ok);
+        doc
+    }
+
+    #[test]
+    fn projects_inventory_for_self_report_and_micro_otter_and_sanitizes_secret_keys() {
+        let mut doc = sample_inventory_document();
+        doc.custom = Some(BTreeMap::from([
+            ("plant_zone".into(), json!("line-a")),
+            ("api_secret_token".into(), json!("should-be-stripped")),
+            (
+                "nested".into(),
+                json!({ "ok": 1, "snmpCommunity": "private", "dbPassword": "x" }),
+            ),
+        ]));
+        doc.overrides = Some(BTreeMap::from([(
+            "custom.secret_field".into(),
+            OverrideRecord {
+                source: OverrideSourceKind::Static,
+                original_value: Some(json!({ "oldPassword": "y", "keep": true })),
+            },
+        )]));
+
+        let projected = project_inventory(
+            &doc,
+            ProjectionContext {
+                source: Source::SelfReport,
+                observed_at: "2026-12-12T12:00:00Z",
+                target_ip: None,
+                known_mac: None,
+                preferred_interface: Some("eth0"),
+                fallback_source_mac: None,
+                capture_interfaces: &[],
+                local_time_zone: Some("Europe/Berlin"),
+                extra_raw: Map::new(),
+                ports: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        assert!(!projected.warnings.is_empty());
+        let device = projected.device.expect("device");
+        assert_eq!(device.mac_address, "00:1B:1B:01:02:03");
+        assert_eq!(device.interfaces.len(), 1);
+        assert_eq!(device.interfaces[0].speed, Some(1_000_000_000));
+        let obs = &device.observations[0];
+        assert_eq!(obs.source, Source::SelfReport);
+        assert_eq!(obs.fields["hostname"], json!("hmi-node-01"));
+        assert_eq!(obs.fields["vendor"], json!("Siemens AG"));
+        assert_eq!(obs.fields["model"], json!("SIMATIC IPC627E"));
+        assert_eq!(obs.fields["partNumber"], json!("6ES7647-8BD30"));
+        assert_eq!(obs.fields["serialNumber"], json!("SN-IPC-99"));
+        assert_eq!(obs.fields["firmwareVersion"], json!("V24.01"));
+        assert_eq!(obs.fields["operatingSystem"], json!("Ubuntu 24.04.1 LTS"));
+        assert_eq!(obs.fields["operatingSystemVendor"], json!("Canonical"));
+        assert_eq!(obs.fields["osAccuracy"], json!(100));
+        assert_eq!(obs.fields["networkMask"], json!("255.255.255.0"));
+        assert_eq!(obs.fields["gatewayAddress"], json!("192.168.10.1"));
+        assert_eq!(obs.fields["localTimeZone"], json!("Europe/Berlin"));
+        assert!(obs.raw.get("serialClaim").is_none());
+        assert_eq!(obs.raw["architecture"], json!("x86_64"));
+        assert_eq!(
+            obs.raw["microOtterInventory"]["schema"],
+            json!("micro-otter.inventory")
+        );
+        assert_eq!(
+            obs.raw["microOtterInventory"]["custom"]["plant_zone"],
+            json!("line-a")
+        );
+        assert!(
+            obs.raw["microOtterInventory"]["custom"]
+                .get("api_secret_token")
+                .is_none()
+        );
+        assert!(
+            obs.raw["microOtterInventory"]["custom"]["nested"]
+                .get("snmpCommunity")
+                .is_none()
+        );
+        assert!(
+            obs.raw["microOtterInventory"]["overrides"]
+                .get("custom.secret_field")
+                .is_none()
+        );
+
+        let export = ScanExport {
+            format: "otserver-scan".into(),
+            schema_version: 2,
+            scanner: ScannerInfo {
+                name: "OTserver Otter".into(),
+                version: "0.4.0".into(),
+                npcap_version: None,
+            },
+            scan: ScanInfo {
+                id: Uuid::new_v4().to_string(),
+                started_at: "2026-12-12T12:00:00Z".into(),
+                finished_at: "2026-12-12T12:00:01Z".into(),
+                targets: vec!["192.168.10.0/24".into()],
+                interface: InterfaceRef {
+                    id: "eth0".into(),
+                    name: "eth0".into(),
+                    mac_address: Some("00:1B:1B:01:02:03".into()),
+                    addresses: vec!["192.168.10.25".into()],
+                    ip_route_policy: Some("operating-system".into()),
+                },
+                partial: false,
+            },
+            devices: vec![device],
+            links: Vec::new(),
+            unresolved: Vec::new(),
+            warnings: Vec::new(),
+            errors: Vec::new(),
+        };
+        validate(&export).unwrap();
+    }
+
+    #[test]
+    fn validates_settings_fail_closed_and_redacts_credential_debug() {
+        let mut settings = ProbeSettings {
+            enabled: true,
+            ..ProbeSettings::default()
+        };
+        // Missing trust config fails closed.
+        assert!(settings.validate().is_err());
+
+        // Invalid fingerprint rejected.
+        settings
+            .pinned_fingerprints
+            .insert("192.0.2.1".into(), "not-hex".into());
+        assert!(settings.validate().is_err());
+
+        // Valid fingerprint passes for authMode = None.
+        settings.pinned_fingerprints.insert(
+            "192.0.2.1".into(),
+            "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
+                .into(),
+        );
+        assert!(settings.validate().is_ok());
+
+        // Password mode requires password credential.
+        settings.auth_mode = Some(AuthMode::Password);
+        assert!(settings.validate().is_err());
+
+        let cred = Credential {
+            auth_mode: Some(AuthMode::Password),
+            username: Some("otter".into()),
+            password: Some("super-secret-password".into()),
+            client_cert_pem: None,
+            client_key_pem: None,
+        };
+        let debug_text = format!("{cred:?}");
+        assert!(!debug_text.contains("super-secret-password"));
+        assert!(debug_text.contains("[REDACTED]"));
+
+        settings.credentials.push(cred);
+        assert!(settings.validate().is_ok());
+        assert_eq!(settings.secret_values(), vec!["super-secret-password"]);
+
+        // mTLS mode requires cert + key PEM.
+        settings.auth_mode = Some(AuthMode::MtlsPq);
+        settings.credentials = vec![Credential {
+            auth_mode: Some(AuthMode::MtlsPq),
+            client_cert_pem: Some(
+                "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----".into(),
+            ),
+            client_key_pem: Some(
+                "-----BEGIN PRIVATE KEY-----\nBB==\n-----END PRIVATE KEY-----".into(),
+            ),
+            ..Credential::default()
+        }];
+        assert!(settings.validate().is_ok());
+        assert_eq!(
+            settings.secret_values(),
+            vec!["-----BEGIN PRIVATE KEY-----\nBB==\n-----END PRIVATE KEY-----"]
+        );
+    }
+
+    #[tokio::test]
+    async fn queries_live_pq_tls_micro_otter_agent_across_auth_and_trust_modes() {
+        use chrono::Utc;
+        use micro_otter::cache::InventoryCache;
+        use micro_otter::collectors::{CollectorOutput, CollectorPayload};
+        use micro_otter::config::{
+            AuthMode as ServerAuthMode, AuthenticationConfig, Config as AgentConfig,
+            TlsConfig as AgentTlsConfig,
+        };
+        use micro_otter::overrides::OverrideEngine;
+        use micro_otter::server::HttpsServer;
+        use micro_otter::sources::SourceEvaluator;
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType,
+            ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ML_DSA_65,
+            SanType,
+        };
+        use std::sync::Arc;
+
+        async fn build_seeded_cache(
+            cfg: Arc<AgentConfig>,
+            sample_doc: &InventoryDocument,
+        ) -> Arc<InventoryCache> {
+            let evaluator = SourceEvaluator::new(cfg.commands.clone());
+            let override_engine = Arc::new(OverrideEngine::new(evaluator).unwrap());
+            let cache = Arc::new(InventoryCache::new(
+                sample_doc.agent.clone(),
+                Arc::clone(&cfg),
+                override_engine,
+            ));
+            let now = Utc::now();
+            cache
+                .record_collector_success(
+                    micro_otter::InventorySection::Identity,
+                    CollectorOutput::ok(CollectorPayload::Identity(
+                        sample_doc.identity.clone().unwrap(),
+                    )),
+                    now,
+                    1,
+                )
+                .await;
+            cache
+                .record_collector_success(
+                    micro_otter::InventorySection::Network,
+                    CollectorOutput::ok(CollectorPayload::Network(
+                        sample_doc.network.clone().unwrap(),
+                    )),
+                    now,
+                    1,
+                )
+                .await;
+            cache.refresh_overrides().await;
+            cache
+        }
+
+        let sample_doc = sample_inventory_document();
+        let temp = std::env::temp_dir().join(format!("otter-micro-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).unwrap();
+
+        // --- Test A: auth_mode = "none" with pinned fingerprint ---
+        let none_dir = temp.join("none");
+        std::fs::create_dir_all(&none_dir).unwrap();
+        let mut none_cfg = AgentConfig::default();
+        none_cfg.server.listen_addresses = vec!["127.0.0.1".into()];
+        none_cfg.server.allowed_networks = vec!["127.0.0.0/8".into()];
+        none_cfg.authentication.mode = ServerAuthMode::None;
+        let none_cfg = Arc::new(none_cfg);
+        let none_cache = build_seeded_cache(Arc::clone(&none_cfg), &sample_doc).await;
+        let none_server =
+            HttpsServer::bind_with_port_override(none_cfg, none_cache, &none_dir, Some(0))
+                .await
+                .unwrap();
+        let none_port = none_server.local_addrs()[0].port();
+        let none_fp = none_server.cert_info().sha256_fingerprint.clone();
+        let none_handle = none_server.start();
+
+        let none_settings = ProbeSettings {
+            enabled: true,
+            port: none_port,
+            auth_mode: Some(AuthMode::None),
+            timeout_seconds: 5,
+            pinned_fingerprints: BTreeMap::from([("127.0.0.1".into(), none_fp)]),
+            ..ProbeSettings::default()
+        };
+        let outcome = query_target(Ipv4Addr::LOCALHOST, None, &none_settings).await;
+        assert_eq!(outcome.status, ProbeStatus::Success, "{}", outcome.detail);
+        let device = outcome.device.expect("none-mode device");
+        assert_eq!(device.mac_address, "00:1B:1B:01:02:03");
+        assert_eq!(device.observations[0].raw["authMode"], json!("none"));
+        assert_eq!(device.observations[0].raw["trustMode"], json!("pin"));
+        none_handle.shutdown().await;
+
+        // Closed port produces NoResponse (never fails scan).
+        let closed = query_target(Ipv4Addr::LOCALHOST, None, &none_settings).await;
+        assert_eq!(closed.status, ProbeStatus::NoResponse);
+
+        // --- Test B: auth_mode = "password" with pinned fingerprint ---
+        let pw_dir = temp.join("pw");
+        std::fs::create_dir_all(&pw_dir).unwrap();
+        let password_path = pw_dir.join("agent.password");
+        let password = "pq-test-password-123456";
+        std::fs::write(&password_path, format!("{password}\n")).unwrap();
+
+        let mut pw_cfg = AgentConfig::default();
+        pw_cfg.server.listen_addresses = vec!["127.0.0.1".into()];
+        pw_cfg.server.allowed_networks = vec!["127.0.0.0/8".into()];
+        pw_cfg.authentication = AuthenticationConfig {
+            mode: ServerAuthMode::Password,
+            password_file: Some(password_path),
+            username: "otter".into(),
+        };
+        let pw_cfg = Arc::new(pw_cfg);
+        let pw_cache = build_seeded_cache(Arc::clone(&pw_cfg), &sample_doc).await;
+        let pw_server = HttpsServer::bind_with_port_override(pw_cfg, pw_cache, &pw_dir, Some(0))
+            .await
+            .unwrap();
+        let pw_port = pw_server.local_addrs()[0].port();
+        let pw_fp = pw_server.cert_info().sha256_fingerprint.clone();
+        let pw_handle = pw_server.start();
+
+        // Wrong password -> explicit HTTP 401 failure without leaking password.
+        let wrong_settings = ProbeSettings {
+            enabled: true,
+            port: pw_port,
+            auth_mode: Some(AuthMode::Password),
+            timeout_seconds: 5,
+            pinned_fingerprints: BTreeMap::from([("127.0.0.1".into(), pw_fp.clone())]),
+            credentials: vec![Credential {
+                auth_mode: Some(AuthMode::Password),
+                username: Some("otter".into()),
+                password: Some("wrong-password-12345".into()),
+                ..Credential::default()
+            }],
+            ..ProbeSettings::default()
+        };
+        let failed = query_target(Ipv4Addr::LOCALHOST, None, &wrong_settings).await;
+        assert_eq!(failed.status, ProbeStatus::Failure);
+        assert_eq!(failed.stage, "authenticate");
+        assert!(!failed.detail.contains("wrong-password-12345"));
+
+        // Correct password -> full Micro-Otter observation.
+        let ok_settings = ProbeSettings {
+            credentials: vec![Credential {
+                auth_mode: Some(AuthMode::Password),
+                username: Some("otter".into()),
+                password: Some(password.into()),
+                ..Credential::default()
+            }],
+            ..wrong_settings.clone()
+        };
+        let outcome = query_target(Ipv4Addr::LOCALHOST, None, &ok_settings).await;
+        assert_eq!(outcome.status, ProbeStatus::Success, "{}", outcome.detail);
+        let device = outcome.device.expect("password-mode device");
+        assert_eq!(device.ports.len(), 1);
+        assert_eq!(device.ports[0].key, format!("tcp:{pw_port}"));
+        let obs = &device.observations[0];
+        assert_eq!(obs.source, Source::MicroOtter);
+        assert_eq!(obs.fields["hostname"], json!("hmi-node-01"));
+        assert_eq!(obs.raw["authMode"], json!("password"));
+        assert_eq!(obs.raw["trustMode"], json!("pin"));
+        assert_eq!(
+            obs.raw["microOtterInventory"]["schema"],
+            json!("micro-otter.inventory")
+        );
+        assert!(obs.raw.get("serialClaim").is_none());
+
+        // Mismatched fingerprint pin -> fail closed TLS error.
+        let bad_pin_settings = ProbeSettings {
+            pinned_fingerprints: BTreeMap::from([("*".into(), "00".repeat(32))]),
+            ..ok_settings
+        };
+        let pin_fail = query_target(Ipv4Addr::LOCALHOST, None, &bad_pin_settings).await;
+        assert_eq!(pin_fail.status, ProbeStatus::Failure);
+        assert_eq!(pin_fail.stage, "tls");
+        pw_handle.shutdown().await;
+
+        // --- Test C: auth_mode = "mtls_pq" with ML-DSA-65 CA bundle trust ---
+        let mtls_dir = temp.join("mtls");
+        std::fs::create_dir_all(&mtls_dir).unwrap();
+        let mut ca_params = CertificateParams::default();
+        let mut ca_dn = DistinguishedName::new();
+        ca_dn.push(DnType::CommonName, "otter-test-ca");
+        ca_params.distinguished_name = ca_dn;
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca_key = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_params, &ca_key);
+
+        let mut srv_params = CertificateParams::default();
+        srv_params.subject_alt_names = vec![
+            SanType::DnsName("localhost".try_into().unwrap()),
+            SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        ];
+        srv_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let srv_key = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &issuer).unwrap();
+
+        let mut cli_params = CertificateParams::default();
+        cli_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cli_key = KeyPair::generate_for(&PKCS_ML_DSA_65).unwrap();
+        let cli_cert = cli_params.signed_by(&cli_key, &issuer).unwrap();
+
+        let ca_path = mtls_dir.join("ca.pem");
+        let srv_cert_path = mtls_dir.join("server.crt.pem");
+        let srv_key_path = mtls_dir.join("server.key.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        std::fs::write(&srv_cert_path, srv_cert.pem()).unwrap();
+        std::fs::write(&srv_key_path, srv_key.serialize_pem()).unwrap();
+
+        let mut mtls_cfg = AgentConfig::default();
+        mtls_cfg.server.listen_addresses = vec!["127.0.0.1".into()];
+        mtls_cfg.server.allowed_networks = vec!["127.0.0.0/8".into()];
+        mtls_cfg.tls = AgentTlsConfig {
+            certificate_file: Some(srv_cert_path),
+            private_key_file: Some(srv_key_path),
+            client_ca_file: Some(ca_path),
+        };
+        mtls_cfg.authentication.mode = ServerAuthMode::MtlsPq;
+        let mtls_cfg = Arc::new(mtls_cfg);
+        let mtls_cache = build_seeded_cache(Arc::clone(&mtls_cfg), &sample_doc).await;
+        let mtls_server =
+            HttpsServer::bind_with_port_override(mtls_cfg, mtls_cache, &mtls_dir, Some(0))
+                .await
+                .unwrap();
+        let mtls_port = mtls_server.local_addrs()[0].port();
+        let mtls_handle = mtls_server.start();
+
+        let mtls_settings = ProbeSettings {
+            enabled: true,
+            port: mtls_port,
+            auth_mode: Some(AuthMode::MtlsPq),
+            timeout_seconds: 5,
+            ca_pem: Some(ca_cert.pem()),
+            credentials: vec![Credential {
+                auth_mode: Some(AuthMode::MtlsPq),
+                client_cert_pem: Some(cli_cert.pem()),
+                client_key_pem: Some(cli_key.serialize_pem()),
+                ..Credential::default()
+            }],
+            ..ProbeSettings::default()
+        };
+        let mtls_outcome = query_target(Ipv4Addr::LOCALHOST, None, &mtls_settings).await;
+        assert_eq!(
+            mtls_outcome.status,
+            ProbeStatus::Success,
+            "{}",
+            mtls_outcome.detail
+        );
+        let mtls_device = mtls_outcome.device.expect("mtls device");
+        assert_eq!(
+            mtls_device.observations[0].raw["authMode"],
+            json!("mtls_pq")
+        );
+        assert_eq!(mtls_device.observations[0].raw["trustMode"], json!("ca"));
+        mtls_handle.shutdown().await;
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn covers_auth_mode_parsing_validation_errors_and_os_helpers() {
+        assert_eq!("none".parse::<AuthMode>().unwrap(), AuthMode::None);
+        assert_eq!("password".parse::<AuthMode>().unwrap(), AuthMode::Password);
+        assert_eq!("mtls_pq".parse::<AuthMode>().unwrap(), AuthMode::MtlsPq);
+        assert_eq!("mtls-pq".parse::<AuthMode>().unwrap(), AuthMode::MtlsPq);
+        assert!("bogus".parse::<AuthMode>().is_err());
+        assert_eq!(AuthMode::MtlsPq.to_string(), "mtls_pq");
+
+        // Port, timeout, targets, CA PEM, fingerprint key, credential count & conflicts.
+        let base = ProbeSettings::default();
+        assert!(
+            ProbeSettings {
+                port: 0,
+                ..base.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ProbeSettings {
+                timeout_seconds: 0,
+                ..base.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ProbeSettings {
+                timeout_seconds: 121,
+                ..base.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ProbeSettings {
+                targets: vec!["not-an-ip".into()],
+                ..base.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ProbeSettings {
+                ca_pem: Some("not-a-pem".into()),
+                ..base.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ProbeSettings {
+                pinned_fingerprints: BTreeMap::from([("bad-host".into(), "aa".repeat(32))]),
+                ..base.clone()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            validate_credential(
+                &Credential {
+                    username: Some("bad:user".into()),
+                    password: Some("pw".into()),
+                    ..Credential::default()
+                },
+                Some(AuthMode::Password),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_credential(
+                &Credential {
+                    auth_mode: Some(AuthMode::None),
+                    ..Credential::default()
+                },
+                Some(AuthMode::Password),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_credential(
+                &Credential {
+                    auth_mode: Some(AuthMode::MtlsPq),
+                    client_cert_pem: Some(
+                        "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----".into()
+                    ),
+                    ..Credential::default()
+                },
+                Some(AuthMode::MtlsPq),
+            )
+            .is_err()
+        );
+
+        // Target resolution: explicit targets vs fallback probe_targets.
+        let fallback = BTreeSet::from([Ipv4Addr::new(192, 0, 2, 5)]);
+        assert_eq!(resolve_targets(&base, &fallback).unwrap(), fallback);
+        let explicit = ProbeSettings {
+            targets: vec!["192.0.2.10".into()],
+            ..base.clone()
+        };
+        assert_eq!(
+            resolve_targets(&explicit, &fallback).unwrap(),
+            BTreeSet::from([Ipv4Addr::new(192, 0, 2, 10)])
+        );
+
+        // OS version & vendor helpers.
+        let win = OsInfo {
+            family: Some(OsFamily::Windows),
+            name: Some("Windows 11 Pro".into()),
+            version: Some("10.0".into()),
+            build: Some("22631".into()),
+            revision: Some("4169".into()),
+            ..OsInfo::default()
+        };
+        assert_eq!(
+            format_os_version(&win).as_deref(),
+            Some("10.0 (build 22631.4169)")
+        );
+        assert_eq!(infer_os_vendor(&win).as_deref(), Some("Microsoft"));
+        for (distro, expected) in [
+            ("ubuntu", Some("Canonical")),
+            ("debian", Some("Debian")),
+            ("rhel", Some("Red Hat")),
+            ("sles", Some("SUSE")),
+            ("alpine", Some("Alpine Linux")),
+            ("arch", Some("Arch Linux")),
+            ("rocky", Some("Rocky Enterprise Software Foundation")),
+            ("alma", Some("AlmaLinux OS Foundation")),
+            ("custom-os", None),
+        ] {
+            let os = OsInfo {
+                family: Some(OsFamily::Linux),
+                distribution: Some(distro.into()),
+                ..OsInfo::default()
+            };
+            assert_eq!(infer_os_vendor(&os).as_deref(), expected);
+        }
+
+        // Error classification coverage.
+        assert_eq!(
+            classify_client_error(
+                &ClientError::RateLimited {
+                    retry_after_secs: Some(30)
+                },
+                AuthMode::Password
+            )
+            .0,
+            "authenticate"
+        );
+        assert_eq!(
+            classify_client_error(&ClientError::SchemaValidation("bad".into()), AuthMode::None).0,
+            "validate"
+        );
+        assert_eq!(
+            classify_client_error(
+                &ClientError::ResponseTooLarge { limit: 1024 },
+                AuthMode::None
+            )
+            .0,
+            "http"
+        );
+        assert_eq!(
+            classify_client_error(
+                &ClientError::UnexpectedStatus {
+                    status: 500,
+                    body: "err".into()
+                },
+                AuthMode::None
+            )
+            .0,
+            "http"
+        );
+        assert_eq!(
+            classify_client_error(
+                &ClientError::Decompression("bad gzip".into()),
+                AuthMode::None
+            )
+            .0,
+            "http"
+        );
+        assert_eq!(
+            classify_client_error(&ClientError::Http("bad header".into()), AuthMode::None).0,
+            "http"
+        );
+        assert_eq!(
+            classify_client_error(
+                &ClientError::InvalidConfig("bad cfg".into()),
+                AuthMode::None
+            )
+            .0,
+            "configure"
+        );
+        assert!(is_no_response_error(&ClientError::Timeout));
+        assert!(is_no_response_error(&ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused"
+        ))));
+        assert!(!is_no_response_error(&ClientError::Unauthorized));
+    }
+}
