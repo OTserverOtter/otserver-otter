@@ -22,7 +22,7 @@ jobs:
       - run: cargo fmt -- --check
       - run: python3 -B databases/test_generate_database.py
       - run: cargo check --locked
-      - run: cargo test --locked
+      - run: cargo test --locked -- --test-threads=1
         timeout-minutes: 15
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo install cargo-llvm-cov --locked
@@ -32,7 +32,7 @@ jobs:
       - name: Measure application coverage
         run: >-
           cargo llvm-cov --bin otserver-otter --codecov
-          --output-path target/application-codecov.json
+          --output-path target/application-codecov.json -- --test-threads=1
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
         with:

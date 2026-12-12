@@ -565,14 +565,17 @@ Any failed stage fails the gate; preserve stage logs, MongoDB logs, and manageme
 
 CI and release workflows limit each `cargo test --locked` step to 15 minutes so a stalled test
 fails without consuming the entire job budget.
+Linux CI and release checks run Rust tests serially because controller tests launch subprocesses
+while other tests write executable fixtures and reopen state-directory locks.
 
 ```bash
 cargo fmt -- --check
 python3 -B databases/test_generate_database.py
 cargo check --locked
-cargo test --locked
+cargo test --locked -- --test-threads=1
 cargo clippy --locked --all-targets -- -D warnings
 cargo llvm-cov --lib --fail-under-lines 90 --codecov --output-path target/codecov.json -- --test-threads=1
+cargo llvm-cov --bin otserver-otter --codecov --output-path target/application-codecov.json -- --test-threads=1
 ./lab/test.sh
 ./lab/test-pnio.sh
 python3 lab/controller_verify.py target/debug/otserver-otter
