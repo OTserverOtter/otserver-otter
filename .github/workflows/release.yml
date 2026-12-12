@@ -23,7 +23,7 @@ jobs:
       - run: rustup component add rustfmt clippy
       - run: cargo fmt -- --check
       - run: cargo check --locked
-      - run: cargo test --locked
+      - run: cargo test --locked -- --test-threads=1
         timeout-minutes: 15
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: ./lab/test.sh
