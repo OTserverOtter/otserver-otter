@@ -614,4 +614,115 @@ mod tests {
         assert_eq!(runtime.status().state, "disabled");
         assert!(!password_path.exists());
     }
+
+    #[tokio::test]
+    async fn runtime_covers_start_from_disk_mtls_idempotency_and_error_paths() {
+        let dir = TempDir::new();
+        let paths = resolve_internal_paths(Some(dir.path()));
+
+        // SelfReportSections subset mapping & SelfReportConfig validation error
+        let subset = SelfReportSections {
+            identity: false,
+            hardware: false,
+            os: false,
+            network: false,
+            software: true,
+            security: false,
+        };
+        assert!(!subset.is_all_enabled());
+        assert_eq!(
+            subset.to_section_set(),
+            BTreeSet::from([InventorySection::Software])
+        );
+        let invalid_self_report = SelfReportConfig {
+            sections: subset,
+            exclude_fields: vec!["".to_string()],
+        };
+        assert!(
+            invalid_self_report
+                .to_micro_otter_config()
+                .unwrap_err()
+                .contains("Invalid self-report Micro-Otter configuration")
+        );
+
+        // init_internal error when config parent is a file
+        let blocked = dir.path().join("blocked-file");
+        std::fs::write(&blocked, b"x").unwrap();
+        let blocked_paths = resolve_internal_paths(Some(&blocked));
+        assert!(init_internal(&blocked_paths, InitSecurity::None).is_err());
+
+        // start_from_disk fails cleanly when uninitialized
+        let mut runtime = InternalMicroOtterRuntime::new(paths.clone());
+        assert!(runtime.start_from_disk().await.is_err());
+
+        // Invalid policy while stopped sets error status via policy_error
+        let invalid_policy = InternalMicroOtterPolicy {
+            enabled: true,
+            allowed_networks: vec!["not-a-cidr".to_string()],
+            password: Some("pw".to_string()),
+            ..InternalMicroOtterPolicy::default()
+        };
+        assert!(!runtime.reconcile_policy(Some(&invalid_policy)).await);
+        assert_eq!(runtime.status().state, "error");
+        assert!(runtime.status().error.is_some());
+
+        // MtlsPq without client_ca_pem is rejected
+        let missing_ca = InternalMicroOtterPolicy {
+            enabled: true,
+            auth_mode: AuthMode::MtlsPq,
+            client_ca_pem: None,
+            ..InternalMicroOtterPolicy::default()
+        };
+        assert!(!runtime.reconcile_policy(Some(&missing_ca)).await);
+        assert_eq!(runtime.status().state, "error");
+
+        // MtlsPq with a valid generated client CA starts and reports auth_mode == "mtls_pq"
+        let ca_dir = TempDir::new();
+        let managed =
+            crate::micro_otter::ensure_managed_client_cert(ca_dir.path(), "test-client-ca", false)
+                .unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mtls_policy = InternalMicroOtterPolicy {
+            enabled: true,
+            port,
+            listen_addresses: vec!["127.0.0.1".to_string()],
+            allowed_networks: vec!["127.0.0.0/8".to_string()],
+            auth_mode: AuthMode::MtlsPq,
+            username: "   ".to_string(),
+            password: None,
+            client_ca_pem: managed.ca_cert_pem,
+            sections: SelfReportSections::default(),
+            exclude_fields: vec![],
+        };
+        assert!(runtime.reconcile_policy(Some(&mtls_policy)).await);
+        assert!(runtime.is_running());
+        assert_eq!(runtime.status().auth_mode.as_deref(), Some("mtls_pq"));
+
+        // Reconciling the identical policy again is idempotent and clears any error
+        assert!(runtime.reconcile_policy(Some(&mtls_policy)).await);
+        assert!(runtime.status().error.is_none());
+
+        // Disable failure when data_dir/password is a directory
+        runtime.stop().await;
+        let pw_dir = paths.data_dir.join("password");
+        std::fs::create_dir_all(&pw_dir).unwrap();
+        let disable_policy = InternalMicroOtterPolicy {
+            enabled: false,
+            ..mtls_policy
+        };
+        assert!(!runtime.reconcile_policy(Some(&disable_policy)).await);
+        assert_eq!(runtime.status().state, "error");
+        std::fs::remove_dir_all(&pw_dir).unwrap();
+
+        // start_from_disk succeeds using the on-disk config written above
+        let status = runtime.start_from_disk().await.unwrap();
+        assert_eq!(status.state, "running");
+        assert_eq!(status.auth_mode.as_deref(), Some("mtls_pq"));
+        runtime.stop().await;
+        assert!(!runtime.is_running());
+    }
 }

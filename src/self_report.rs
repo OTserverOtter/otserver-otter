@@ -394,12 +394,54 @@ mod tests {
             Some("Europe/Berlin")
         );
         assert_eq!(
+            timezone_from_localtime_target(Path::new("/etc/localtime")),
+            None
+        );
+        assert_eq!(
+            timezone_from_localtime_target(Path::new("/usr/share/zoneinfo/")),
+            None
+        );
+        assert_eq!(
+            timezone_from_localtime_target(Path::new("/usr/share/zoneinfo/Bad\nZone")),
+            None
+        );
+        assert_eq!(
             format_utc_offset(time::UtcOffset::from_hms(2, 0, 0).unwrap()),
             "UTC+02:00"
         );
         assert_eq!(
             format_utc_offset(time::UtcOffset::from_hms(-5, -30, 0).unwrap()),
             "UTC-05:30"
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_with_invalid_config_returns_warning_without_observation() {
+        let invalid = SelfReportConfig {
+            exclude_fields: vec!["".to_string()],
+            ..SelfReportConfig::default()
+        };
+        let out = collect_with_config("", "", &[], &invalid).await;
+        assert!(out.device.is_none());
+        assert!(out.unresolved.is_none());
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("Invalid self-report Micro-Otter configuration"))
+        );
+    }
+
+    #[test]
+    fn build_output_reports_projection_error_for_invalid_inventory_document() {
+        let mut doc = sample_doc();
+        doc.schema = "not-micro-otter".into();
+        let out = build_output(&doc, "", "", &[], "2026-12-12T12:00:00Z", None);
+        assert!(out.device.is_none());
+        assert!(out.unresolved.is_none());
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("Self-report inventory projection failed"))
         );
     }
 

@@ -190,6 +190,55 @@ fn omitting_a_host_inventory_discards_only_its_endpoint_projection() {
     assert_eq!(device.ports[0].key, "udp:161");
 }
 
+#[test]
+fn storage_size_handles_nulls_and_rejects_nul_keys() {
+    assert!(assert_storage_size(&json!({"empty": null, "ok": true, "n": 42})).is_ok());
+    let err = assert_storage_size(&json!({"bad\0key": "value"})).unwrap_err();
+    assert!(err.contains("cannot be stored"));
+}
+
+#[test]
+fn merge_and_fit_omits_unresolved_inventories_and_errors_when_non_inventory_exceeds_limit() {
+    let payload = "x".repeat(600);
+    let mut scan = scan_with_evidence(
+        json!([]),
+        json!([
+            {
+                "source": "snmp",
+                "observedAt": "2026-12-01T10:00:00Z",
+                "fields": {},
+                "raw": {"note": "keep"}
+            },
+            {
+                "source": "micro-otter",
+                "observedAt": "2026-12-01T10:00:01Z",
+                "fields": {},
+                "raw": {"microOtterInventory": {"payload": payload}}
+            },
+            {
+                "source": "micro-otter",
+                "observedAt": "2026-12-01T10:00:02Z",
+                "fields": {},
+                "raw": {"microOtterInventory": {"payload": payload}}
+            }
+        ]),
+    );
+    let full_size = compact_size(&scan).unwrap();
+    // Limit fits after omitting just the second unresolved inventory observation
+    let limit = full_size - 400;
+    let warning = merge_and_fit_export_with_limit(&mut scan, limit)
+        .unwrap()
+        .unwrap();
+    assert!(warning.contains("1 host inventory observation"));
+    assert_eq!(scan.unresolved.len(), 2);
+    assert!(scan.scan.partial);
+
+    // A limit smaller than the base export with no inventories fails cleanly
+    let mut tiny = scan_with_evidence(json!([]), json!([]));
+    let err = merge_and_fit_export_with_limit(&mut tiny, 64).unwrap_err();
+    assert!(err.contains("without host inventories"));
+}
+
 fn scan_with_evidence(devices: serde_json::Value, unresolved: serde_json::Value) -> ScanExport {
     serde_json::from_value(json!({
         "format": "otserver-scan",

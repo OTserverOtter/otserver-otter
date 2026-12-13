@@ -394,6 +394,7 @@ pub struct GuiApp {
     micro_otter_busy: bool,
     micro_otter_stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     micro_otter_rx: Option<Receiver<MicroOtterGuiMessage>>,
+    micro_otter_base_dir: Option<PathBuf>,
     ack_authorized: bool,
 
     interfaces: Vec<CaptureInterface>,
@@ -493,6 +494,7 @@ impl GuiApp {
             micro_otter_busy: false,
             micro_otter_stop_tx: None,
             micro_otter_rx: None,
+            micro_otter_base_dir: None,
             ack_authorized: false,
             interfaces,
             log_text: format!("{}\n", format_log_line("OTserver Otter GUI ready.")),
@@ -1032,7 +1034,8 @@ impl GuiApp {
     }
 
     fn refresh_micro_otter_summary(&mut self) {
-        let paths = internal_micro_otter::resolve_internal_paths(None);
+        let paths =
+            internal_micro_otter::resolve_internal_paths(self.micro_otter_base_dir.as_deref());
         let summary = internal_micro_otter::inspect_installation(&paths);
         if self.micro_otter_summary.is_none()
             && let Some(username) = &summary.username
@@ -1121,8 +1124,9 @@ impl GuiApp {
         self.micro_otter_status = "Initializing Micro-Otter...".into();
         let (tx, rx) = mpsc::channel();
         self.micro_otter_rx = Some(rx);
+        let base_dir = self.micro_otter_base_dir.clone();
         std::thread::spawn(move || {
-            let paths = internal_micro_otter::resolve_internal_paths(None);
+            let paths = internal_micro_otter::resolve_internal_paths(base_dir.as_deref());
             let msg = match internal_micro_otter::init_internal(&paths, security) {
                 Ok(_) => {
                     let summary = internal_micro_otter::inspect_installation(&paths);
@@ -1157,6 +1161,7 @@ impl GuiApp {
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         self.micro_otter_rx = Some(rx);
         self.micro_otter_stop_tx = Some(stop_tx);
+        let base_dir = self.micro_otter_base_dir.clone();
         std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -1172,7 +1177,7 @@ impl GuiApp {
                 }
             };
             rt.block_on(async move {
-                let paths = internal_micro_otter::resolve_internal_paths(None);
+                let paths = internal_micro_otter::resolve_internal_paths(base_dir.as_deref());
                 let mut runtime = internal_micro_otter::InternalMicroOtterRuntime::new(paths);
                 match runtime.start_from_disk().await {
                     Ok(status) => {
@@ -4030,5 +4035,500 @@ mod tests {
         app.micro_otter_setup_username.clear();
         app.open_micro_otter_setup();
         assert_eq!(app.micro_otter_setup_username, "inventory-reader");
+    }
+
+    fn temp_gui_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "otserver-otter-gui-{name}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn micro_otter_credential_labels_and_details_cover_all_auth_modes() {
+        use super::{
+            MicroOtterAuthMode, MicroOtterCredential, micro_otter_credential_detail,
+            micro_otter_credential_label,
+        };
+
+        let empty = MicroOtterCredential::default();
+        assert_eq!(micro_otter_credential_label(&empty), "None");
+        assert_eq!(micro_otter_credential_detail(&empty), "No credentials");
+
+        let user_only = MicroOtterCredential {
+            username: Some("reader".into()),
+            ..MicroOtterCredential::default()
+        };
+        assert_eq!(micro_otter_credential_label(&user_only), "User reader");
+        assert_eq!(
+            micro_otter_credential_detail(&user_only),
+            "Password missing"
+        );
+
+        let pass_only = MicroOtterCredential {
+            password: Some("secret".into()),
+            ..MicroOtterCredential::default()
+        };
+        assert_eq!(micro_otter_credential_label(&pass_only), "User otter");
+        assert_eq!(micro_otter_credential_detail(&pass_only), "Password set");
+
+        let mtls_incomplete = MicroOtterCredential {
+            auth_mode: Some(MicroOtterAuthMode::MtlsPq),
+            client_cert_pem: Some("CERT".into()),
+            ..MicroOtterCredential::default()
+        };
+        assert_eq!(micro_otter_credential_label(&mtls_incomplete), "mTLS PQ");
+        assert_eq!(
+            micro_otter_credential_detail(&mtls_incomplete),
+            "Client certificate or key missing"
+        );
+
+        let mtls_complete = MicroOtterCredential {
+            client_cert_pem: Some("CERT".into()),
+            client_key_pem: Some("KEY".into()),
+            ..MicroOtterCredential::default()
+        };
+        assert_eq!(micro_otter_credential_label(&mtls_complete), "mTLS PQ");
+        assert_eq!(
+            micro_otter_credential_detail(&mtls_complete),
+            "Client certificate and key set"
+        );
+    }
+
+    #[test]
+    fn micro_otter_settings_panel_selects_adds_removes_and_preserves_mtls_credentials() {
+        use super::{MicroOtterAuthMode, MicroOtterCredential, MicroOtterCredentials};
+        use eframe::egui::{self, epaint::Shape};
+
+        let _config_guard = crate::CONFIG_FILE_TEST_LOCK.lock().unwrap();
+        let config_path = std::env::current_exe()
+            .unwrap()
+            .with_file_name("otter.json");
+        if config_path.exists() {
+            return;
+        }
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(config_path);
+
+        let config = ScannerConfig {
+            micro_otter: Some(true),
+            micro_otter_port: Some(7984),
+            micro_otter_credentials: Some(MicroOtterCredentials::Multiple(vec![
+                MicroOtterCredential {
+                    auth_mode: Some(MicroOtterAuthMode::Password),
+                    username: Some("first-user".into()),
+                    password: Some("first-secret".into()),
+                    ..MicroOtterCredential::default()
+                },
+                MicroOtterCredential {
+                    auth_mode: Some(MicroOtterAuthMode::MtlsPq),
+                    client_cert_pem: Some("-----BEGIN CERTIFICATE-----".into()),
+                    client_key_pem: Some("-----BEGIN PRIVATE KEY-----".into()),
+                    ..MicroOtterCredential::default()
+                },
+            ])),
+            ..ScannerConfig::default()
+        };
+        let mut app = GuiApp::new(ScannerConfigs::Single(Box::new(config)));
+        let base_dir = temp_gui_dir("settings");
+        app.micro_otter_base_dir = Some(base_dir.clone());
+
+        assert_eq!(
+            app.micro_otter_credential_row_labels(),
+            vec!["1. User first-user".to_string(), "2. mTLS PQ".to_string()]
+        );
+
+        let context = egui::Context::default();
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 5000.0));
+
+        fn click_label(
+            app: &mut GuiApp,
+            context: &egui::Context,
+            screen_rect: egui::Rect,
+            label: &str,
+            occurrence: usize,
+        ) -> String {
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    ..egui::RawInput::default()
+                },
+                |ctx| app.update_ui(ctx),
+            );
+            let rendered = format!("{:?}", output.shapes);
+            let position = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    Shape::Text(text) if text.galley.job.text == label => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .nth(occurrence)
+                .unwrap_or_else(|| panic!("missing clickable label {label} #{occurrence}"));
+            for pressed in [true, false] {
+                let _ = context.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen_rect),
+                        events: vec![
+                            egui::Event::PointerMoved(position),
+                            egui::Event::PointerButton {
+                                pos: position,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::default(),
+                            },
+                        ],
+                        ..egui::RawInput::default()
+                    },
+                    |ctx| app.update_ui(ctx),
+                );
+            }
+            rendered
+        }
+
+        let initial_rendered = click_label(&mut app, &context, screen_rect, "2. mTLS PQ", 0);
+        assert!(initial_rendered.contains("Micro-Otter Settings"));
+        assert!(!initial_rendered.contains("first-secret"));
+        assert_eq!(app.selected_micro_otter, 1);
+
+        let mtls_rendered = format!(
+            "{:?}",
+            context
+                .run(
+                    egui::RawInput {
+                        screen_rect: Some(screen_rect),
+                        ..egui::RawInput::default()
+                    },
+                    |ctx| app.update_ui(ctx),
+                )
+                .shapes
+        );
+        assert!(mtls_rendered.contains("mTLS PQ credential is preserved from otter.json"));
+
+        // Add Credential button (3rd occurrence: SNMP, OPC UA, Micro-Otter)
+        click_label(&mut app, &context, screen_rect, "Add Credential", 2);
+        assert_eq!(app.micro_otter_credentials.len(), 3);
+        assert_eq!(app.selected_micro_otter, 2);
+
+        // Remove the newly added credential (last Remove button in the Micro-Otter grid)
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..egui::RawInput::default()
+            },
+            |ctx| app.update_ui(ctx),
+        );
+        let remove_positions: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.job.text == "Remove" => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .collect();
+        let last_remove = *remove_positions.last().expect("Remove button");
+        for pressed in [true, false] {
+            let _ = context.run(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    events: vec![
+                        egui::Event::PointerMoved(last_remove),
+                        egui::Event::PointerButton {
+                            pos: last_remove,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::default(),
+                        },
+                    ],
+                    ..egui::RawInput::default()
+                },
+                |ctx| app.update_ui(ctx),
+            );
+        }
+        assert_eq!(app.micro_otter_credentials.len(), 2);
+
+        // Single non-default credential serializes as Single
+        app.micro_otter_credentials.truncate(1);
+        app.selected_micro_otter = 0;
+        app.load_micro_otter_buffers();
+        assert!(matches!(
+            app.micro_otter_credentials_config(),
+            Some(MicroOtterCredentials::Single(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(base_dir);
+    }
+
+    #[test]
+    fn micro_otter_setup_popup_validates_modes_generates_password_and_initializes_agent() {
+        use super::{MicroOtterGuiMessage, MicroOtterGuiSecurityMode};
+        use eframe::egui::{self, epaint::Shape};
+
+        let base_dir = temp_gui_dir("setup");
+        let mut app = GuiApp::new(ScannerConfigs::Single(Box::default()));
+        app.micro_otter_base_dir = Some(base_dir.clone());
+        let context = egui::Context::default();
+        let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 5000.0));
+
+        fn click_text(
+            app: &mut GuiApp,
+            context: &egui::Context,
+            screen_rect: egui::Rect,
+            label: &str,
+        ) {
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    ..egui::RawInput::default()
+                },
+                |ctx| app.update_ui(ctx),
+            );
+            let position = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    Shape::Text(text) if text.galley.job.text == label => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing clickable text {label}"));
+            for pressed in [true, false] {
+                let _ = context.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen_rect),
+                        events: vec![
+                            egui::Event::PointerMoved(position),
+                            egui::Event::PointerButton {
+                                pos: position,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::default(),
+                            },
+                        ],
+                        ..egui::RawInput::default()
+                    },
+                    |ctx| app.update_ui(ctx),
+                );
+            }
+        }
+
+        fn pump_until(
+            app: &mut GuiApp,
+            context: &egui::Context,
+            screen_rect: egui::Rect,
+            pred: impl Fn(&GuiApp) -> bool,
+        ) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while !pred(app) && std::time::Instant::now() < deadline {
+                let _ = context.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen_rect),
+                        ..egui::RawInput::default()
+                    },
+                    |ctx| app.update_ui(ctx),
+                );
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+
+        // Uninitialized Start Agent opens setup popup
+        click_text(&mut app, &context, screen_rect, "Start Agent");
+        assert!(app.micro_otter_setup_open);
+
+        // Password validation rejects empty password
+        app.run_micro_otter_init(false);
+        assert!(
+            app.micro_otter_status
+                .contains("Enter or generate a password")
+        );
+
+        // Clicking Generate populates a password and toggles show_password
+        click_text(&mut app, &context, screen_rect, "Generate");
+        assert!(!app.micro_otter_setup_password.is_empty());
+        assert!(app.micro_otter_setup_show_password);
+
+        // Clicking Cancel clears password and closes popup
+        click_text(&mut app, &context, screen_rect, "Cancel");
+        assert!(!app.micro_otter_setup_open);
+        assert!(app.micro_otter_setup_password.is_empty());
+
+        // Reopen via Setup Micro-Otter... button
+        click_text(&mut app, &context, screen_rect, "Setup Micro-Otter...");
+        assert!(app.micro_otter_setup_open);
+
+        // Switch to mTLS mode: empty CA validation + invalid CA file error path
+        app.micro_otter_security_mode = MicroOtterGuiSecurityMode::MtlsPq;
+        let mtls_out = context.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..egui::RawInput::default()
+            },
+            |ctx| app.update_ui(ctx),
+        );
+        assert!(format!("{:?}", mtls_out.shapes).contains("Client CA PEM:"));
+        app.run_micro_otter_init(false);
+        assert!(
+            app.micro_otter_status
+                .contains("Select a client CA certificate")
+        );
+
+        app.micro_otter_setup_ca_file = base_dir
+            .join("missing-ca.pem")
+            .to_string_lossy()
+            .into_owned();
+        app.run_micro_otter_init(false);
+        assert!(app.micro_otter_busy);
+        // Busy guards ignore duplicate init/start calls
+        app.run_micro_otter_init(false);
+        app.start_internal_micro_otter();
+        pump_until(&mut app, &context, screen_rect, |a| !a.micro_otter_busy);
+        assert!(
+            app.micro_otter_summary
+                .as_ref()
+                .is_some_and(|s| s.initialized)
+        );
+
+        // Starting with a missing client CA file hits the startup error path
+        app.start_internal_micro_otter();
+        pump_until(&mut app, &context, screen_rect, |a| !a.micro_otter_busy);
+        assert!(!app.micro_otter_running);
+        assert!(
+            app.micro_otter_status
+                .contains("Could not start Micro-Otter")
+        );
+
+        // Initializing against a non-directory path hits the init failure path
+        let blocked_path = base_dir.join("not-a-directory");
+        std::fs::write(&blocked_path, b"file").unwrap();
+        app.micro_otter_base_dir = Some(blocked_path);
+        app.micro_otter_security_mode = MicroOtterGuiSecurityMode::None;
+        app.run_micro_otter_init(false);
+        pump_until(&mut app, &context, screen_rect, |a| !a.micro_otter_busy);
+        assert!(app.micro_otter_status.contains("Micro-Otter init failed"));
+        app.micro_otter_base_dir = Some(base_dir.clone());
+
+        // Initialize with Password mode via button
+        app.open_micro_otter_setup();
+        app.micro_otter_setup_username = "custom-reader".into();
+        click_text(&mut app, &context, screen_rect, "Generate");
+        click_text(&mut app, &context, screen_rect, "Initialize");
+        assert!(app.micro_otter_busy);
+        pump_until(&mut app, &context, screen_rect, |a| !a.micro_otter_busy);
+        assert!(
+            app.micro_otter_summary
+                .as_ref()
+                .is_some_and(|s| s.initialized)
+        );
+        assert!(app.micro_otter_status.contains("Initialized successfully"));
+
+        // Re-init with None mode via popup warning & Initialize button
+        app.open_micro_otter_setup();
+        app.micro_otter_security_mode = MicroOtterGuiSecurityMode::None;
+        let none_out = context.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..egui::RawInput::default()
+            },
+            |ctx| app.update_ui(ctx),
+        );
+        assert!(format!("{:?}", none_out.shapes).contains("Without authentication"));
+        click_text(&mut app, &context, screen_rect, "Initialize");
+        pump_until(&mut app, &context, screen_rect, |a| !a.micro_otter_busy);
+        assert!(
+            app.micro_otter_summary
+                .as_ref()
+                .is_some_and(|s| s.initialized)
+        );
+
+        // Update on-disk port to a free local port so Start Agent binds cleanly
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let paths = otserver_otter::internal_micro_otter::resolve_internal_paths(Some(&base_dir));
+        let mut cfg = micro_otter::config::Config::from_file(&paths.config_path).unwrap();
+        cfg.server.port = port;
+        cfg.server.listen_addresses = vec!["127.0.0.1".into()];
+        micro_otter::app::write_config_file(&paths.config_path, &cfg).unwrap();
+
+        // Start Agent and wait for Running status
+        click_text(&mut app, &context, screen_rect, "Start Agent");
+        assert!(app.micro_otter_busy);
+        pump_until(&mut app, &context, screen_rect, |a| !a.micro_otter_busy);
+        assert!(
+            app.micro_otter_running,
+            "status: {}",
+            app.micro_otter_status
+        );
+        assert!(app.micro_otter_status.contains("Running on port"));
+
+        // Stop Agent via button and wait for Stopped
+        click_text(&mut app, &context, screen_rect, "Stop Agent");
+        pump_until(&mut app, &context, screen_rect, |a| {
+            !a.micro_otter_running && !a.micro_otter_busy
+        });
+        assert!(!app.micro_otter_running);
+        assert!(app.micro_otter_status.contains("Initialized (stopped"));
+
+        // Verify Initialized { auto_start: true }, Error, and Disconnected handling in update_ui
+        let summary = app.micro_otter_summary.clone().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.micro_otter_rx = Some(rx);
+        app.micro_otter_busy = true;
+        tx.send(MicroOtterGuiMessage::Initialized {
+            summary,
+            auto_start: true,
+        })
+        .unwrap();
+        // First pump receives Initialized and kicks off start_internal_micro_otter
+        let _ = context.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..egui::RawInput::default()
+            },
+            |ctx| app.update_ui(ctx),
+        );
+        pump_until(&mut app, &context, screen_rect, |a| !a.micro_otter_busy);
+        assert!(
+            app.micro_otter_running,
+            "status: {}",
+            app.micro_otter_status
+        );
+        app.stop_internal_micro_otter();
+        pump_until(&mut app, &context, screen_rect, |a| {
+            !a.micro_otter_running && !a.micro_otter_busy
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.micro_otter_rx = Some(rx);
+        app.micro_otter_busy = true;
+        tx.send(MicroOtterGuiMessage::Error("boom".into())).unwrap();
+        let _ = context.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+        assert_eq!(app.micro_otter_status, "boom");
+        assert!(!app.micro_otter_busy);
+
+        let (tx, rx) = std::sync::mpsc::channel::<MicroOtterGuiMessage>();
+        app.micro_otter_rx = Some(rx);
+        app.micro_otter_busy = true;
+        drop(tx);
+        let _ = context.run(egui::RawInput::default(), |ctx| app.update_ui(ctx));
+        assert!(app.micro_otter_rx.is_none());
+        assert!(!app.micro_otter_busy);
+
+        let _ = std::fs::remove_dir_all(base_dir);
     }
 }

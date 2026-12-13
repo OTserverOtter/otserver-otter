@@ -6719,4 +6719,269 @@ mod tests {
         assert_eq!(load_config().unwrap(), ScannerConfigs::default());
         assert!(!path.exists());
     }
+
+    #[test]
+    fn micro_otter_probe_settings_resolves_cli_flags_files_pins_and_validation_errors() {
+        let dir = std::env::temp_dir().join(format!("otter-mo-settings-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let managed =
+            otserver_otter::micro_otter::ensure_managed_client_cert(&dir, "cli-test", false)
+                .unwrap();
+        let ca_path = dir.join("ca.pem");
+        std::fs::write(&ca_path, managed.ca_cert_pem.as_deref().unwrap()).unwrap();
+        let managed_cred =
+            otserver_otter::micro_otter::load_managed_client_credential(&dir).unwrap();
+        let cert_path = dir.join("client.pem");
+        let key_path = dir.join("client.key");
+        std::fs::write(&cert_path, managed_cred.client_cert_pem.as_deref().unwrap()).unwrap();
+        std::fs::write(&key_path, managed_cred.client_key_pem.as_deref().unwrap()).unwrap();
+        let pw_path = dir.join("pw.txt");
+        std::fs::write(&pw_path, "secret-pass\r\n").unwrap();
+        let empty_pw_path = dir.join("empty-pw.txt");
+        std::fs::write(&empty_pw_path, "\r\n").unwrap();
+
+        let fp = "ab".repeat(32);
+
+        // Password mode via CLI flags + pin + CA + target override
+        let mut scan_args = args();
+        scan_args.micro_otter = true;
+        scan_args.micro_otter_auth_mode = Some("password".into());
+        scan_args.micro_otter_targets = vec!["192.0.2.10".into()];
+        scan_args.micro_otter_ca = Some(ca_path.clone());
+        scan_args.micro_otter_pins = vec![format!("192.0.2.10={fp}"), fp.clone()];
+        scan_args.micro_otter_username = Some("reader".into());
+        scan_args.micro_otter_password_file = Some(pw_path.clone());
+
+        let settings = micro_otter_probe_settings(&scan_args, &ScannerConfig::default()).unwrap();
+        assert!(settings.enabled);
+        assert_eq!(settings.targets, vec!["192.0.2.10"]);
+        assert_eq!(
+            settings.auth_mode,
+            Some(otserver_otter::micro_otter::AuthMode::Password)
+        );
+        assert!(settings.ca_pem.is_some());
+        assert_eq!(settings.pinned_fingerprints.len(), 2);
+        assert_eq!(settings.credentials.len(), 1);
+        assert_eq!(settings.credentials[0].username.as_deref(), Some("reader"));
+        assert_eq!(
+            settings.credentials[0].password.as_deref(),
+            Some("secret-pass")
+        );
+
+        // mTLS mode via CLI client cert + key
+        let mut mtls_args = args();
+        mtls_args.micro_otter = true;
+        mtls_args.micro_otter_auth_mode = Some("mtls_pq".into());
+        mtls_args.micro_otter_client_cert = Some(cert_path.clone());
+        mtls_args.micro_otter_client_key = Some(key_path.clone());
+        let config_with_ca = ScannerConfig {
+            micro_otter_ca_pem: Some("   ".into()),
+            ..ScannerConfig::default()
+        };
+        let mtls_settings = micro_otter_probe_settings(&mtls_args, &config_with_ca).unwrap();
+        assert!(mtls_settings.ca_pem.is_none());
+        assert_eq!(
+            mtls_settings.credentials[0].auth_mode,
+            Some(otserver_otter::micro_otter::AuthMode::MtlsPq)
+        );
+
+        // Error branches: invalid auth mode, missing CA, invalid pin target, empty password file,
+        // missing password/cert/key files
+        let mut bad = args();
+        bad.micro_otter_auth_mode = Some("bogus".into());
+        assert!(micro_otter_probe_settings(&bad, &ScannerConfig::default()).is_err());
+
+        let mut bad = args();
+        bad.micro_otter_ca = Some(dir.join("missing.pem"));
+        assert!(
+            micro_otter_probe_settings(&bad, &ScannerConfig::default())
+                .unwrap_err()
+                .contains("--micro-otter-ca")
+        );
+
+        let mut bad = args();
+        bad.micro_otter_pins = vec![format!("not-an-ip={fp}")];
+        assert!(
+            micro_otter_probe_settings(&bad, &ScannerConfig::default())
+                .unwrap_err()
+                .contains("--micro-otter-pin")
+        );
+
+        let mut bad = args();
+        bad.micro_otter_password_file = Some(empty_pw_path);
+        assert!(
+            micro_otter_probe_settings(&bad, &ScannerConfig::default())
+                .unwrap_err()
+                .contains("must not be empty")
+        );
+
+        let mut bad = args();
+        bad.micro_otter_password_file = Some(dir.join("missing-pw.txt"));
+        assert!(
+            micro_otter_probe_settings(&bad, &ScannerConfig::default())
+                .unwrap_err()
+                .contains("--micro-otter-password-file")
+        );
+
+        let mut bad = args();
+        bad.micro_otter_client_cert = Some(dir.join("missing-cert.pem"));
+        assert!(
+            micro_otter_probe_settings(&bad, &ScannerConfig::default())
+                .unwrap_err()
+                .contains("--micro-otter-client-cert")
+        );
+
+        let mut bad = args();
+        bad.micro_otter_client_key = Some(dir.join("missing-key.pem"));
+        assert!(
+            micro_otter_probe_settings(&bad, &ScannerConfig::default())
+                .unwrap_err()
+                .contains("--micro-otter-client-key")
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn apply_and_run_micro_otter_probes_handle_failures_budget_limits_and_concurrency() {
+        let mut devices = Vec::new();
+        let mut unresolved = Vec::new();
+        let mut warnings = Vec::new();
+        let mut budget = otserver_otter::scan_size::InventoryBudget::default();
+        let logger = StdoutLogger;
+
+        // None result
+        assert!(!apply_micro_otter_probe(
+            &mut devices,
+            &mut unresolved,
+            &mut warnings,
+            &mut budget,
+            &logger,
+            None,
+        ));
+
+        // JoinError (panicked probe task)
+        let handle: tokio::task::JoinHandle<(Ipv4Addr, otserver_otter::micro_otter::QueryOutcome)> =
+            tokio::spawn(async move {
+                panic!("simulated probe panic");
+            });
+        let join_err = handle.await.unwrap_err();
+        assert!(apply_micro_otter_probe(
+            &mut devices,
+            &mut unresolved,
+            &mut warnings,
+            &mut budget,
+            &logger,
+            Some(Err(join_err)),
+        ));
+        assert!(warnings.iter().any(|w| w.contains("probe task failed")));
+
+        // Failure outcome with warning + oversized inventory exceeding per-host limit
+        let huge_payload = "x".repeat(otserver_otter::scan_size::LIMITS.host_inventory_bytes + 64);
+        let outcome = otserver_otter::micro_otter::QueryOutcome {
+            status: protocols::ProbeStatus::Failure,
+            stage: "inventory",
+            endpoint: "https://192.0.2.5:7984".into(),
+            timeout: "2s".into(),
+            detail: "auth failed".into(),
+            primary_mac: Some("00:11:22:33:44:55".into()),
+            device: None,
+            unresolved: Some(otserver_otter::contract::Observation {
+                source: otserver_otter::contract::Source::MicroOtter,
+                observed_at: "2026-12-12T00:00:00Z".into(),
+                ip_address: Some("192.0.2.5".into()),
+                mac_address: None,
+                fields: std::collections::BTreeMap::new(),
+                raw: serde_json::json!({"microOtterInventory": {"blob": huge_payload}}),
+                warnings: Vec::new(),
+            }),
+            warnings: vec!["partial section".into()],
+        };
+        assert!(apply_micro_otter_probe(
+            &mut devices,
+            &mut unresolved,
+            &mut warnings,
+            &mut budget,
+            &logger,
+            Some(Ok((Ipv4Addr::new(192, 0, 2, 5), outcome))),
+        ));
+        assert!(warnings.iter().any(|w| w.contains("Inventory omitted")));
+
+        // Pre-cancelled run_micro_otter_probes exits immediately
+        let settings = otserver_otter::micro_otter::ProbeSettings {
+            enabled: true,
+            port: 1,
+            timeout_seconds: 1,
+            ..otserver_otter::micro_otter::ProbeSettings::default()
+        };
+        let cancelled = AtomicBool::new(true);
+        assert!(
+            !probe_micro_otter(
+                BTreeSet::from([Ipv4Addr::LOCALHOST]),
+                &mut devices,
+                &mut unresolved,
+                &mut warnings,
+                &mut budget,
+                &settings,
+                &logger,
+                &cancelled,
+            )
+            .await
+        );
+
+        // > 8 targets exercises the concurrency cap (tasks.len() == 8) against closed loopback port
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let fast_settings = otserver_otter::micro_otter::ProbeSettings {
+            enabled: true,
+            port: closed_port,
+            timeout_seconds: 1,
+            ..otserver_otter::micro_otter::ProbeSettings::default()
+        };
+        let targets: BTreeSet<Ipv4Addr> = (1..=9)
+            .map(|octet| Ipv4Addr::new(127, 0, 0, octet))
+            .collect();
+        let not_cancelled = AtomicBool::new(false);
+        let _ = probe_micro_otter(
+            targets,
+            &mut devices,
+            &mut unresolved,
+            &mut warnings,
+            &mut budget,
+            &fast_settings,
+            &logger,
+            &not_cancelled,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn scan_upload_part_rejects_directories_and_write_atomic_cleans_up_on_error() {
+        let dir = std::env::temp_dir().join(format!("otter-upload-part-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let err = scan_upload_part(&dir).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let write_err = write_atomic_with(&dir.join("out.json"), |_file| {
+            Err(std::io::Error::other("simulated write failure"))
+        })
+        .await
+        .unwrap_err();
+        assert!(write_err.contains("Could not write export"));
+
+        // Replacing a directory path fails finalize and removes temp file
+        let target_dir = dir.join("existing-dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let finalize_err = write_atomic_with(&target_dir, |mut file| {
+            std::io::Write::write_all(&mut file, b"{}")
+        })
+        .await
+        .unwrap_err();
+        assert!(finalize_err.contains("Could not finalize export"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

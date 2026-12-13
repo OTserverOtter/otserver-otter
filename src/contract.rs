@@ -782,7 +782,7 @@ mod tests {
         let restored: ScanExport = serde_json::from_value(value).unwrap();
         assert_eq!(restored.unresolved[0].source, Source::MicroOtter);
 
-        // Invalid embedded inventory (unknown top-level property rejected by inventory-v1.schema.json)
+        // Invalid embedded inventory in unresolved (unknown top-level property rejected by inventory-v1.schema.json)
         let mut invalid_scan = scan.clone();
         invalid_scan.unresolved[0].raw["microOtterInventory"]["unexpectedField"] = json!(true);
         let err = validate(&invalid_scan).unwrap_err();
@@ -790,6 +790,40 @@ mod tests {
             err.contains("inventory-v1.schema.json"),
             "unexpected error: {err}"
         );
+
+        // Invalid embedded inventory inside devices[].observations[] is also rejected
+        let mut invalid_device_scan = scan.clone();
+        let mut bad_raw = invalid_device_scan.unresolved[0].raw.clone();
+        bad_raw["microOtterInventory"]["unexpectedField"] = json!(true);
+        invalid_device_scan.unresolved.clear();
+        invalid_device_scan.devices.push(Device {
+            mac_address: "00:11:22:33:44:55".into(),
+            mac_addresses: vec!["00:11:22:33:44:55".into()],
+            ip_addresses: vec!["192.0.2.10".into()],
+            observations: vec![Observation {
+                source: Source::MicroOtter,
+                observed_at: "2026-12-12T12:00:00Z".into(),
+                ip_address: Some("192.0.2.10".into()),
+                mac_address: Some("00:11:22:33:44:55".into()),
+                fields: BTreeMap::new(),
+                raw: bad_raw,
+                warnings: Vec::new(),
+            }],
+            ..Device::default()
+        });
+        let err = validate(&invalid_device_scan).unwrap_err();
+        assert!(
+            err.contains("inventory-v1.schema.json"),
+            "unexpected error: {err}"
+        );
+
+        // normalize_device_macs leaves a device with an invalid primary MAC untouched
+        let mut bad_device = Device {
+            mac_address: "not-a-mac".into(),
+            ..Device::default()
+        };
+        normalize_device_macs(&mut bad_device);
+        assert_eq!(bad_device.mac_address, "not-a-mac");
     }
 
     #[test]
