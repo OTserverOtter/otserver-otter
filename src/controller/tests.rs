@@ -2922,16 +2922,20 @@ fn managed_mtls_without_explicit_credentials_generates_scanner_client_cert() {
         creds[0].auth_mode,
         Some(otserver_otter::micro_otter::AuthMode::MtlsPq)
     );
-    assert!(creds[0]
-        .client_cert_pem
-        .as_deref()
-        .unwrap()
-        .contains("BEGIN CERTIFICATE"));
-    assert!(creds[0]
-        .client_key_pem
-        .as_deref()
-        .unwrap()
-        .contains("BEGIN PRIVATE KEY"));
+    assert!(
+        creds[0]
+            .client_cert_pem
+            .as_deref()
+            .unwrap()
+            .contains("BEGIN CERTIFICATE")
+    );
+    assert!(
+        creds[0]
+            .client_key_pem
+            .as_deref()
+            .unwrap()
+            .contains("BEGIN PRIVATE KEY")
+    );
 
     let inspected = otserver_otter::micro_otter::inspect_managed_client_cert(&dir);
     assert_eq!(inspected.state, "ready");

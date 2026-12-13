@@ -1888,14 +1888,12 @@ fn mapped_config_with_state_dir(
             .map_err(|_| {
                 Error::Local("Could not initialize scanner-managed Micro-Otter client certificate.")
             })?;
-            let managed_cred =
-                otserver_otter::micro_otter::load_managed_client_credential(state_dir).map_err(
-                    |_| {
-                        Error::Local(
-                            "Could not load scanner-managed Micro-Otter client certificate.",
-                        )
-                    },
-                )?;
+            let managed_cred = otserver_otter::micro_otter::load_managed_client_credential(
+                state_dir,
+            )
+            .map_err(|_| {
+                Error::Local("Could not load scanner-managed Micro-Otter client certificate.")
+            })?;
             let mut creds = config
                 .micro_otter_credentials
                 .take()

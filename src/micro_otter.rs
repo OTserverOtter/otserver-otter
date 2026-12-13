@@ -1562,14 +1562,7 @@ pub async fn query_target(
     let (device, unresolved) = discovered_root
         .as_ref()
         .map(|root| {
-            project_root_discovery(
-                root,
-                target,
-                port,
-                known_mac,
-                trust_mode,
-                advertised_mode,
-            )
+            project_root_discovery(root, target, port, known_mac, trust_mode, advertised_mode)
         })
         .unwrap_or((None, None));
     QueryOutcome {
@@ -1608,9 +1601,7 @@ fn project_root_discovery(
     fields.insert("ipAddress".into(), json!(target_ip));
     if let Some(mac) = &primary_mac {
         fields.insert("macAddress".into(), json!(mac));
-        if let Some(vendor) =
-            oui_data::lookup(mac).map(|entry| entry.organization().to_owned())
-        {
+        if let Some(vendor) = oui_data::lookup(mac).map(|entry| entry.organization().to_owned()) {
             insert_opt_field(&mut fields, "networkAdapterVendor", Some(&vendor));
         }
     }
@@ -1654,7 +1645,10 @@ fn project_root_discovery(
             "route": [],
         }]),
     );
-    raw.insert("endpoint".into(), json!(format!("https://{target}:{port}/")));
+    raw.insert(
+        "endpoint".into(),
+        json!(format!("https://{target}:{port}/")),
+    );
     raw.insert("port".into(), json!(port));
     raw.insert("trustMode".into(), json!(trust_mode));
     if let Some(mode) = advertised_auth {
@@ -1662,10 +1656,7 @@ fn project_root_discovery(
     }
     raw.insert("authenticated".into(), json!(false));
     raw.insert("inventoryCollected".into(), json!(false));
-    raw.insert(
-        "microOtterAgentId".into(),
-        json!(root.agent.id.to_string()),
-    );
+    raw.insert("microOtterAgentId".into(), json!(root.agent.id.to_string()));
     if let Some(ver) = version {
         raw.insert("microOtterAgentVersion".into(), json!(ver));
     }
@@ -1972,10 +1963,10 @@ pub fn inspect_managed_client_cert(base_dir: &std::path::Path) -> ManagedClientC
     {
         return ManagedClientCertificateStatus::error(err, None);
     }
-    let ca_fingerprint = validate_fingerprint(&ca_info.sha256_fingerprint)
-        .unwrap_or_else(|_| ca_info.sha256_fingerprint);
+    let ca_fingerprint =
+        validate_fingerprint(&ca_info.sha256_fingerprint).unwrap_or(ca_info.sha256_fingerprint);
     let client_fingerprint = validate_fingerprint(&client_info.sha256_fingerprint)
-        .unwrap_or_else(|_| client_info.sha256_fingerprint);
+        .unwrap_or(client_info.sha256_fingerprint);
     ManagedClientCertificateStatus {
         state: "ready".to_string(),
         ca_cert_pem: Some(ca_pem),
@@ -2057,12 +2048,15 @@ pub fn ensure_managed_client_cert(
         .signed_by(&client_key, &issuer)
         .map_err(|err| format!("Could not sign ML-DSA-65 client certificate: {err}"))?;
 
-    let (ca_cert_path, ca_key_path, client_cert_path, client_key_path) =
-        client_tls_paths(base_dir);
+    let (ca_cert_path, ca_key_path, client_cert_path, client_key_path) = client_tls_paths(base_dir);
     write_managed_pem(&ca_cert_path, ca_cert.pem().as_bytes(), false)?;
     write_managed_pem(&ca_key_path, ca_key.serialize_pem().as_bytes(), true)?;
     write_managed_pem(&client_cert_path, client_cert.pem().as_bytes(), false)?;
-    write_managed_pem(&client_key_path, client_key.serialize_pem().as_bytes(), true)?;
+    write_managed_pem(
+        &client_key_path,
+        client_key.serialize_pem().as_bytes(),
+        true,
+    )?;
 
     let status = inspect_managed_client_cert(base_dir);
     if status.state != "ready" {
@@ -3011,18 +3005,28 @@ mod tests {
         use micro_otter::sources::SourceEvaluator;
         use std::sync::Arc;
 
-        let dir = std::env::temp_dir().join(format!(
-            "otter-managed-client-cert-test-{}",
-            Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("otter-managed-client-cert-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
         assert_eq!(inspect_managed_client_cert(&dir).state, "uninitialized");
 
         let first = ensure_managed_client_cert(&dir, "plant-scanner-01", false).unwrap();
         assert_eq!(first.state, "ready");
-        assert!(first.ca_cert_pem.as_deref().unwrap().contains("BEGIN CERTIFICATE"));
-        assert!(first.client_cert_pem.as_deref().unwrap().contains("BEGIN CERTIFICATE"));
+        assert!(
+            first
+                .ca_cert_pem
+                .as_deref()
+                .unwrap()
+                .contains("BEGIN CERTIFICATE")
+        );
+        assert!(
+            first
+                .client_cert_pem
+                .as_deref()
+                .unwrap()
+                .contains("BEGIN CERTIFICATE")
+        );
         assert_eq!(first.ca_fingerprint.as_deref().unwrap().len(), 64);
         assert_eq!(first.client_fingerprint.as_deref().unwrap().len(), 64);
         assert!(first.expires_at.is_some());
@@ -3074,9 +3078,7 @@ mod tests {
         cache
             .record_collector_success(
                 micro_otter::InventorySection::Identity,
-                CollectorOutput::ok(CollectorPayload::Identity(
-                    sample.identity.clone().unwrap(),
-                )),
+                CollectorOutput::ok(CollectorPayload::Identity(sample.identity.clone().unwrap())),
                 chrono::Utc::now(),
                 1,
             )

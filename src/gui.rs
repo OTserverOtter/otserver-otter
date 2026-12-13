@@ -3499,8 +3499,12 @@ mod tests {
         use super::{MicroOtterAuthMode, MicroOtterCredential, MicroOtterCredentials};
         let mtls = MicroOtterCredential {
             auth_mode: Some(MicroOtterAuthMode::MtlsPq),
-            client_cert_pem: Some("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into()),
-            client_key_pem: Some("-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----".into()),
+            client_cert_pem: Some(
+                "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into(),
+            ),
+            client_key_pem: Some(
+                "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----".into(),
+            ),
             ..MicroOtterCredential::default()
         };
         let config = ScannerConfig {
