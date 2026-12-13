@@ -621,6 +621,10 @@ Reports live under `lab/artifacts/controller.*/` and record both source revision
 binary digest. PRs, main and release tags use the management SHA committed in
 `.github/workflows/controller.yml`. Update the pin by PR. Manual paired runs accept an explicit
 40-character management SHA; only the weekly compatibility check follows management `main`.
+Otter CI opts into `OTTER_MANAGEMENT_LEGACY_BASELINE=1` only for `c2f96eeb456761d958446ef537e957f0426f4269`,
+which predates the six Micro-Otter suites. The seven baseline suites still must run without skips.
+The baseline uses its own pinned Otter contract fixtures and runs the candidate scanner from a separate checkout.
+Current management CI requires all 13 suites without skips and retains its application coverage gate.
 Release/tag runs require the baseline pair, and only stable tags on main's history can publish.
 Keep `contracts/scanner-config-fields.json` in sync with serialized `ScannerConfig` field names;
 the Rust roundtrip test checks the fixture and management checks profile/credential coverage.

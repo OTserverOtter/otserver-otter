@@ -3,13 +3,23 @@ set -euo pipefail
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 MANAGEMENT=$(CDPATH='' cd -- "${1:-$ROOT/..}" && pwd -P)
+MANAGEMENT_COMMIT=$(git -C "$MANAGEMENT" rev-parse HEAD)
+LEGACY_BASELINE=0
 REQUIRED_SUITES=(
   tests/int/{otter-client,otter-management,otter-security}.int.spec.ts
   tests/int/{otserver-otter,import-site-policy,otter-deletion,otter-releases}.int.spec.ts
-  tests/int/{micro-otter,micro-otter-freshness,micro-otter-validation}.int.spec.ts
-  tests/int/{otter-embedded-policy,otter-inventory-size}.int.spec.ts
-  tests/int/micro-otter-branch-coverage.int.spec.tsx
 )
+if [[ ${OTTER_MANAGEMENT_LEGACY_BASELINE:-0} == 1 &&
+      "$MANAGEMENT_COMMIT" == c2f96eeb456761d958446ef537e957f0426f4269 ]]; then
+  LEGACY_BASELINE=1
+  printf 'Checking legacy controller compatibility with management %s (before Micro-Otter suites).\n' "$MANAGEMENT_COMMIT"
+else
+  REQUIRED_SUITES+=(
+    tests/int/{micro-otter,micro-otter-freshness,micro-otter-validation}.int.spec.ts
+    tests/int/{otter-embedded-policy,otter-inventory-size}.int.spec.ts
+    tests/int/micro-otter-branch-coverage.int.spec.tsx
+  )
+fi
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
@@ -22,8 +32,14 @@ for file in package.json pnpm-lock.yaml vitest.config.mts "${REQUIRED_SUITES[@]}
   [[ -f "$MANAGEMENT/$file" ]] || fail "Missing $file in $MANAGEMENT; select an OTserver checkout with controller-v1 tests."
 done
 [[ -d "$MANAGEMENT/node_modules" ]] || fail "Install management dependencies first: pnpm --dir \"$MANAGEMENT\" install --frozen-lockfile"
-[[ $(CDPATH='' cd -- "$MANAGEMENT/otserver-otter" && pwd -P) == "$ROOT" ]] || \
-  fail 'Run the client checkout at MANAGEMENT/otserver-otter so contract tests use the same source as the binary.'
+if [[ "$LEGACY_BASELINE" == 1 ]]; then
+  fixture_commit=$(git -C "$MANAGEMENT" rev-parse "$MANAGEMENT_COMMIT:otserver-otter")
+  [[ $(git -C "$MANAGEMENT/otserver-otter" rev-parse HEAD) == "$fixture_commit" ]] || \
+    fail 'Initialize the pinned Otter submodule in the legacy management checkout for its contract tests.'
+else
+  [[ $(CDPATH='' cd -- "$MANAGEMENT/otserver-otter" && pwd -P) == "$ROOT" ]] || \
+    fail 'Run the client checkout at MANAGEMENT/otserver-otter so contract tests use the same source as the binary.'
+fi
 
 RUNTIME=${CONTAINER_RUNTIME:-}
 if [[ -z "$RUNTIME" ]]; then
@@ -77,7 +93,7 @@ cp -- "$CARGO_TARGET_DIR/debug/micro-otter" "$MICRO_OTTER_BIN"
 step inventory-conformance cargo test --locked --no-default-features --features schema \
   --manifest-path "$ROOT/micro-otter/Cargo.toml" --test library_api shared_inventory_conformance_cases
 {
-  printf 'management_commit=%s\n' "$(git -C "$MANAGEMENT" rev-parse HEAD)"
+  printf 'management_commit=%s\n' "$MANAGEMENT_COMMIT"
   printf 'otter_commit=%s\n' "$(git -C "$ROOT" rev-parse HEAD)"
   printf 'otter_client_sha256=%s\n' "$(sha256sum "$OTTER_CLIENT_BIN" | cut -d' ' -f1)"
   printf 'micro_otter_commit=%s\n' "$(git -C "$ROOT/micro-otter" rev-parse HEAD)"
