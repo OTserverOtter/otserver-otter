@@ -3,10 +3,9 @@ use crate::{
     format_log_line, load_config, nonempty_opt, prepare_scans, run_scan_batch, save_config_sync,
 };
 use eframe::egui;
+use micro_otter::config::DEFAULT_AUTH_USERNAME;
 use otserver_otter::contract::Device;
-use otserver_otter::internal_micro_otter::{
-    self, DiskInitSummary, InternalMicroOtterStatus,
-};
+use otserver_otter::internal_micro_otter::{self, DiskInitSummary, InternalMicroOtterStatus};
 use otserver_otter::profinet::{self, CaptureInterface};
 use otserver_otter::protocols::{OpcuaCredential, OpcuaCredentials};
 use otserver_otter::snmp::{Credentials as SnmpCredentials, Settings as SnmpSettings};
@@ -418,7 +417,7 @@ impl GuiApp {
             controller_rx: None,
             micro_otter_setup_open: false,
             micro_otter_security_mode: MicroOtterGuiSecurityMode::Password,
-            micro_otter_setup_username: "micro-otter".into(),
+            micro_otter_setup_username: DEFAULT_AUTH_USERNAME.into(),
             micro_otter_setup_password: String::new(),
             micro_otter_setup_show_password: false,
             micro_otter_setup_ca_file: String::new(),
@@ -889,6 +888,11 @@ impl GuiApp {
     fn refresh_micro_otter_summary(&mut self) {
         let paths = internal_micro_otter::resolve_internal_paths(None);
         let summary = internal_micro_otter::inspect_installation(&paths);
+        if self.micro_otter_summary.is_none()
+            && let Some(username) = &summary.username
+        {
+            self.micro_otter_setup_username.clone_from(username);
+        }
         if summary.initialized {
             let mode = summary
                 .auth_mode
@@ -915,7 +919,13 @@ impl GuiApp {
     fn open_micro_otter_setup(&mut self) {
         self.micro_otter_security_mode = MicroOtterGuiSecurityMode::Password;
         if self.micro_otter_setup_username.trim().is_empty() {
-            self.micro_otter_setup_username = "micro-otter".into();
+            self.micro_otter_setup_username = self
+                .micro_otter_summary
+                .as_ref()
+                .and_then(|summary| summary.username.as_deref())
+                .filter(|username| !username.trim().is_empty())
+                .unwrap_or(DEFAULT_AUTH_USERNAME)
+                .into();
         }
         self.micro_otter_setup_open = true;
     }
@@ -932,10 +942,16 @@ impl GuiApp {
                         "Enter or generate a password before initializing.".into();
                     return;
                 }
-                let username = self.micro_otter_setup_username.trim().to_string();
+                let saved_username = self
+                    .micro_otter_summary
+                    .as_ref()
+                    .and_then(|summary| summary.username.as_deref());
+                let username = self.micro_otter_setup_username.trim();
                 micro_otter::InitSecurity::Password {
                     password,
-                    username: (!username.is_empty()).then_some(username),
+                    username: (!username.is_empty()
+                        && saved_username != Some(self.micro_otter_setup_username.as_str()))
+                    .then(|| username.to_owned()),
                     password_file: None,
                 }
             }
@@ -969,7 +985,9 @@ impl GuiApp {
                         auto_start,
                     }
                 }
-                Err(error) => MicroOtterGuiMessage::Error(format!("Micro-Otter init failed: {error}")),
+                Err(error) => {
+                    MicroOtterGuiMessage::Error(format!("Micro-Otter init failed: {error}"))
+                }
             };
             let _ = tx.send(msg);
         });
@@ -1047,16 +1065,14 @@ impl GuiApp {
             );
             if let Some(summary) = &self.micro_otter_summary
                 && summary.initialized
+                && let Some(fp) = &summary.fingerprint
             {
-                if let Some(fp) = &summary.fingerprint {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Certificate SHA-256:");
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(fp).monospace().small())
-                                .selectable(true),
-                        );
-                    });
-                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Certificate SHA-256:");
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(fp).monospace().small()).selectable(true),
+                    );
+                });
             }
             ui.horizontal_wrapped(|ui| {
                 let setup_label = if self
@@ -1140,7 +1156,7 @@ impl GuiApp {
                             ui,
                             "Username:",
                             egui::TextEdit::singleline(&mut self.micro_otter_setup_username)
-                                .hint_text("micro-otter"),
+                                .hint_text(DEFAULT_AUTH_USERNAME),
                         );
                         ui.horizontal(|ui| {
                             ui.label("Password:");
@@ -3687,21 +3703,40 @@ mod tests {
     }
 
     #[test]
-    fn micro_otter_setup_defaults_to_password_security() {
-        let mut app = GuiApp::new(ScannerConfigs::Single(Box::new(ScannerConfig::default())));
+    fn micro_otter_setup_defaults_to_password_security_and_preserves_a_custom_username() {
+        let mut app = GuiApp::new(ScannerConfigs::Single(Box::default()));
         assert_eq!(
             app.micro_otter_security_mode,
             super::MicroOtterGuiSecurityMode::Password
         );
         assert!(!app.micro_otter_setup_open);
+        assert_eq!(app.micro_otter_setup_username, "otter");
 
         app.micro_otter_security_mode = super::MicroOtterGuiSecurityMode::None;
+        app.micro_otter_setup_username.clear();
         app.open_micro_otter_setup();
         assert!(app.micro_otter_setup_open);
         assert_eq!(
             app.micro_otter_security_mode,
             super::MicroOtterGuiSecurityMode::Password
         );
+        assert_eq!(app.micro_otter_setup_username, "otter");
+
+        app.micro_otter_setup_username = "micro-otter".into();
+        app.open_micro_otter_setup();
         assert_eq!(app.micro_otter_setup_username, "micro-otter");
+
+        app.micro_otter_summary = Some(super::DiskInitSummary {
+            initialized: true,
+            config_path: PathBuf::new(),
+            data_dir: PathBuf::new(),
+            auth_mode: Some(micro_otter::config::AuthMode::Password),
+            username: Some("inventory-reader".into()),
+            port: None,
+            fingerprint: None,
+        });
+        app.micro_otter_setup_username.clear();
+        app.open_micro_otter_setup();
+        assert_eq!(app.micro_otter_setup_username, "inventory-reader");
     }
 }

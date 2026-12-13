@@ -6,14 +6,15 @@
 //! `raw` summary keys without `raw.serialClaim` or credentials.
 
 use crate::contract::{Device, Observation, Source};
-use crate::internal_micro_otter::SelfReportConfig;
-use crate::micro_otter::{ProjectionContext, project_inventory};
+use crate::internal_micro_otter::{SelfReportConfig, resolve_internal_paths};
+use crate::micro_otter::{ProjectionContext, inventory_last_success, project_inventory};
 use crate::profinet::CaptureInterface;
-use micro_otter::{InventoryDocument, collect_inventory_with_config};
+use micro_otter::InventoryDocument;
+use micro_otter::collect::collect_inventory_with_status;
+use micro_otter::config::load_or_create_agent_id;
 use serde_json::Map;
 use std::path::Path;
 use std::sync::Arc;
-use uuid::Uuid;
 
 #[derive(Clone, Debug, Default)]
 pub struct SelfReportOutput {
@@ -52,8 +53,22 @@ pub async fn collect_with_config(
             };
         }
     };
-    let document = match collect_inventory_with_config(micro_config, Uuid::new_v4()).await {
-        Ok(document) => document,
+    let path = resolve_internal_paths(None)
+        .data_dir
+        .join("self-report-agent-id");
+    let agent_id = match load_or_create_agent_id(&path) {
+        Ok(agent_id) => agent_id,
+        Err(error) => {
+            return SelfReportOutput {
+                warnings: vec![format!(
+                    "Could not load the self-report installation ID: {error}"
+                )],
+                ..SelfReportOutput::default()
+            };
+        }
+    };
+    let (document, status) = match collect_inventory_with_status(micro_config, agent_id).await {
+        Ok(snapshot) => snapshot,
         Err(error) => {
             return SelfReportOutput {
                 device: None,
@@ -65,14 +80,27 @@ pub async fn collect_with_config(
         }
     };
 
-    build_output(
+    let mut output = build_output(
         &document,
         selected_interface,
         selected_source_mac,
         capture_interfaces,
         &crate::now(),
         local_time_zone().as_deref(),
-    )
+    );
+    if let Some(observation) = output
+        .device
+        .as_mut()
+        .and_then(|device| device.observations.first_mut())
+        .or(output.unresolved.as_mut())
+        && let Some(raw) = observation.raw.as_object_mut()
+    {
+        raw.insert(
+            "microOtterLastSuccess".into(),
+            inventory_last_success(&status),
+        );
+    }
+    output
 }
 
 pub fn build_output(
@@ -175,6 +203,7 @@ mod tests {
         NetworkInterface as MicroNetworkInterface, OsFamily, OsInfo,
     };
     use serde_json::json;
+    use uuid::Uuid;
 
     fn sample_doc() -> InventoryDocument {
         let mut doc = InventoryDocument::new(AgentInfo {

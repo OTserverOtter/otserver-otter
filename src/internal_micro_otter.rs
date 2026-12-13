@@ -9,12 +9,12 @@
 
 use micro_otter::app::{
     InitOptions, InitResult, InitSecurity, RunningAgent, init_installation_with_options,
-    load_existing_certificate, start_agent, write_config_file, write_password_file,
+    load_existing_certificate, remove_managed_password, start_agent, write_config_file,
+    write_password_file,
 };
 use micro_otter::config::{AuthMode, Config, ResolvedPaths, resolve_init_paths};
 use micro_otter::{CollectOptions, InventorySection};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -45,12 +45,7 @@ impl Default for SelfReportSections {
 
 impl SelfReportSections {
     pub fn is_all_enabled(&self) -> bool {
-        self.identity
-            && self.hardware
-            && self.os
-            && self.network
-            && self.software
-            && self.security
+        self.identity && self.hardware && self.os && self.network && self.software && self.security
     }
 
     pub fn to_section_set(&self) -> BTreeSet<InventorySection> {
@@ -114,7 +109,7 @@ impl SelfReportConfig {
 }
 
 /// Policy for running Otter's embedded PQ-TLS Micro-Otter HTTPS agent.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct InternalMicroOtterPolicy {
     pub enabled: bool,
@@ -150,21 +145,6 @@ impl Default for InternalMicroOtterPolicy {
     }
 }
 
-impl InternalMicroOtterPolicy {
-    /// Deterministic SHA-256 digest of the policy (used to detect changes without storing secrets in plaintext).
-    pub fn digest(&self) -> String {
-        let mut hasher = Sha256::new();
-        if let Ok(bytes) = serde_json::to_vec(self) {
-            hasher.update(bytes);
-        }
-        hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
-    }
-}
-
 /// Credential-safe runtime status of Otter's embedded Micro-Otter agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -178,6 +158,12 @@ pub struct InternalMicroOtterStatus {
     pub fingerprint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_stale: Option<bool>,
 }
 
 impl InternalMicroOtterStatus {
@@ -188,6 +174,9 @@ impl InternalMicroOtterStatus {
             auth_mode: None,
             fingerprint: None,
             error: None,
+            policy_revision: None,
+            policy_expires_at: None,
+            policy_stale: None,
         }
     }
 
@@ -198,6 +187,7 @@ impl InternalMicroOtterStatus {
             auth_mode: None,
             fingerprint: None,
             error: Some(message.into()),
+            ..Self::disabled()
         }
     }
 }
@@ -209,6 +199,7 @@ pub struct DiskInitSummary {
     pub config_path: PathBuf,
     pub data_dir: PathBuf,
     pub auth_mode: Option<AuthMode>,
+    pub username: Option<String>,
     pub port: Option<u16>,
     pub fingerprint: Option<String>,
 }
@@ -220,7 +211,11 @@ pub fn resolve_internal_paths(base_dir: Option<&Path>) -> ResolvedPaths {
     match base_dir {
         Some(dir) => {
             let root = dir.join("micro-otter");
-            resolve_init_paths(false, Some(root.join("config.json")), Some(root.join("data")))
+            resolve_init_paths(
+                false,
+                Some(root.join("config.json")),
+                Some(root.join("data")),
+            )
         }
         None => resolve_init_paths(false, None, None),
     }
@@ -228,10 +223,7 @@ pub fn resolve_internal_paths(base_dir: Option<&Path>) -> ResolvedPaths {
 
 /// Initializes Otter's internal Micro-Otter configuration, persistent UUID, ML-DSA-65 certificate,
 /// and selected security mode.
-pub fn init_internal(
-    paths: &ResolvedPaths,
-    security: InitSecurity,
-) -> Result<InitResult, String> {
+pub fn init_internal(paths: &ResolvedPaths, security: InitSecurity) -> Result<InitResult, String> {
     init_installation_with_options(paths, &InitOptions { security })
         .map_err(|error| error.to_string())
 }
@@ -252,6 +244,9 @@ pub fn inspect_installation(paths: &ResolvedPaths) -> DiskInitSummary {
         config_path: paths.config_path.clone(),
         data_dir: paths.data_dir.clone(),
         auth_mode: config.as_ref().map(|cfg| cfg.authentication.mode),
+        username: config
+            .as_ref()
+            .map(|cfg| cfg.authentication.username.clone()),
         port: config.as_ref().map(|cfg| cfg.server.port),
         fingerprint,
     }
@@ -261,7 +256,7 @@ pub fn inspect_installation(paths: &ResolvedPaths) -> DiskInitSummary {
 pub struct InternalMicroOtterRuntime {
     paths: ResolvedPaths,
     agent: Option<RunningAgent>,
-    applied_digest: Option<String>,
+    applied_policy: Option<InternalMicroOtterPolicy>,
     status: InternalMicroOtterStatus,
 }
 
@@ -270,7 +265,7 @@ impl InternalMicroOtterRuntime {
         Self {
             paths,
             agent: None,
-            applied_digest: None,
+            applied_policy: None,
             status: InternalMicroOtterStatus::disabled(),
         }
     }
@@ -295,39 +290,65 @@ impl InternalMicroOtterRuntime {
             .map_err(|error| error.to_string())?;
         let status = status_from_running_agent(&agent);
         self.agent = Some(agent);
-        self.applied_digest = None;
         self.status = status.clone();
         Ok(status)
     }
 
     /// Reconciles the embedded agent against a managed [`InternalMicroOtterPolicy`].
     /// Auto-initializes persistent UUID and ML-DSA-65 certificates when enabling.
-    pub async fn reconcile_policy(&mut self, policy: Option<&InternalMicroOtterPolicy>) {
+    pub async fn reconcile_policy(&mut self, policy: Option<&InternalMicroOtterPolicy>) -> bool {
         let Some(policy) = policy else {
-            self.stop().await;
-            return;
+            return false;
         };
         if !policy.enabled {
             self.stop().await;
-            return;
+            if remove_managed_password(&self.paths.data_dir).is_err() {
+                self.status = InternalMicroOtterStatus::error(
+                    "Could not remove the obsolete internal Micro-Otter password.",
+                );
+                return false;
+            }
+            return true;
         }
-        let digest = policy.digest();
-        if self.agent.is_some() && self.applied_digest.as_deref() == Some(digest.as_str()) {
-            return;
+        if self.agent.is_some() && self.applied_policy.as_ref() == Some(policy) {
+            self.status.error = None;
+            return true;
         }
 
+        let Ok(config) = self.policy_config(policy) else {
+            self.policy_error("Internal Micro-Otter policy is invalid.");
+            return false;
+        };
+        let previous = self.applied_policy.take();
         self.stop().await;
 
-        match self.apply_and_start(policy).await {
+        match self.apply_and_start(policy, &config).await {
             Ok(agent) => {
                 self.status = status_from_running_agent(&agent);
                 self.agent = Some(agent);
-                self.applied_digest = Some(digest);
+                self.applied_policy = Some(policy.clone());
+                true
             }
-            Err(message) => {
-                self.applied_digest = Some(digest);
-                self.status = InternalMicroOtterStatus::error(message);
+            Err(_) => {
+                if let Some(previous) = previous
+                    && let Ok(config) = self.policy_config(&previous)
+                    && let Ok(agent) = self.apply_and_start(&previous, &config).await
+                {
+                    self.status = status_from_running_agent(&agent);
+                    self.agent = Some(agent);
+                    self.applied_policy = Some(previous);
+                }
+                self.policy_error("Could not apply the internal Micro-Otter policy.");
+                false
             }
+        }
+    }
+
+    fn policy_error(&mut self, message: &'static str) {
+        if self.agent.is_some() {
+            self.status.error = Some(message.into());
+        } else {
+            self.status = InternalMicroOtterStatus::error(message);
         }
     }
 
@@ -336,22 +357,15 @@ impl InternalMicroOtterRuntime {
         if let Some(agent) = self.agent.take() {
             agent.shutdown().await;
         }
-        self.applied_digest = None;
+        self.applied_policy = None;
         self.status = InternalMicroOtterStatus::disabled();
     }
 
-    async fn apply_and_start(
-        &self,
-        policy: &InternalMicroOtterPolicy,
-    ) -> Result<RunningAgent, String> {
+    fn policy_config(&self, policy: &InternalMicroOtterPolicy) -> Result<Config, String> {
         let mut config = Config::default();
         config.server.port = policy.port;
-        if !policy.listen_addresses.is_empty() {
-            config.server.listen_addresses = policy.listen_addresses.clone();
-        }
-        if !policy.allowed_networks.is_empty() {
-            config.server.allowed_networks = policy.allowed_networks.clone();
-        }
+        config.server.listen_addresses = policy.listen_addresses.clone();
+        config.server.allowed_networks = policy.allowed_networks.clone();
         policy.sections.apply_to_config(&mut config);
         config.exclude_fields = policy.exclude_fields.clone();
         config.authentication.mode = policy.auth_mode;
@@ -365,7 +379,7 @@ impl InternalMicroOtterRuntime {
                 config.tls.client_ca_file = None;
             }
             AuthMode::Password => {
-                let password = policy
+                policy
                     .password
                     .as_deref()
                     .filter(|pw| !pw.trim().is_empty())
@@ -373,14 +387,11 @@ impl InternalMicroOtterRuntime {
                         "Internal Micro-Otter password mode requires a configured password."
                             .to_string()
                     })?;
-                let pw_path = self.paths.data_dir.join("password");
-                write_password_file(&pw_path, password)
-                    .map_err(|error| format!("Could not write internal Micro-Otter password file: {error}"))?;
-                config.authentication.password_file = Some(pw_path);
+                config.authentication.password_file = Some(self.paths.data_dir.join("password"));
                 config.tls.client_ca_file = None;
             }
             AuthMode::MtlsPq => {
-                let ca_pem = policy
+                policy
                     .client_ca_pem
                     .as_deref()
                     .filter(|pem| !pem.trim().is_empty())
@@ -388,10 +399,7 @@ impl InternalMicroOtterRuntime {
                         "Internal Micro-Otter mTLS mode requires a client CA certificate (PEM)."
                             .to_string()
                     })?;
-                let ca_path = self.paths.data_dir.join("client-ca.pem");
-                write_password_file(&ca_path, ca_pem)
-                    .map_err(|error| format!("Could not write internal Micro-Otter client CA file: {error}"))?;
-                config.tls.client_ca_file = Some(ca_path);
+                config.tls.client_ca_file = Some(self.paths.data_dir.join("client-ca.pem"));
                 config.authentication.password_file = None;
             }
         }
@@ -399,7 +407,25 @@ impl InternalMicroOtterRuntime {
         config
             .validate()
             .map_err(|error| format!("Invalid internal Micro-Otter policy: {error}"))?;
-        write_config_file(&self.paths.config_path, &config)
+        Ok(config)
+    }
+
+    async fn apply_and_start(
+        &self,
+        policy: &InternalMicroOtterPolicy,
+        config: &Config,
+    ) -> Result<RunningAgent, String> {
+        if let (Some(path), Some(password)) =
+            (&config.authentication.password_file, &policy.password)
+        {
+            write_password_file(path, password).map_err(|error| error.to_string())?;
+        } else {
+            remove_managed_password(&self.paths.data_dir).map_err(|error| error.to_string())?;
+        }
+        if let (Some(path), Some(pem)) = (&config.tls.client_ca_file, &policy.client_ca_pem) {
+            write_password_file(path, pem).map_err(|error| error.to_string())?;
+        }
+        write_config_file(&self.paths.config_path, config)
             .map_err(|error| format!("Could not save internal Micro-Otter config: {error}"))?;
 
         // Auto-init persistent agent UUID and ML-DSA-65 TLS certificate before starting.
@@ -427,6 +453,7 @@ fn status_from_running_agent(agent: &RunningAgent) -> InternalMicroOtterStatus {
         auth_mode: Some(auth_mode_str(agent.config().authentication.mode).to_string()),
         fingerprint: Some(agent.cert_info().sha256_fingerprint.clone()),
         error: None,
+        ..InternalMicroOtterStatus::disabled()
     }
 }
 
@@ -437,8 +464,10 @@ mod tests {
     struct TempDir(PathBuf);
     impl TempDir {
         fn new() -> Self {
-            let path = std::env::temp_dir()
-                .join(format!("otter-internal-micro-otter-{}", uuid::Uuid::new_v4()));
+            let path = std::env::temp_dir().join(format!(
+                "otter-internal-micro-otter-{}",
+                uuid::Uuid::new_v4()
+            ));
             std::fs::create_dir_all(&path).expect("create temp dir");
             Self(path)
         }
@@ -497,6 +526,7 @@ mod tests {
         let summary = inspect_installation(&paths);
         assert!(summary.initialized);
         assert_eq!(summary.auth_mode, Some(AuthMode::Password));
+        assert_eq!(summary.username.as_deref(), Some("micro-otter"));
         assert_eq!(
             summary.fingerprint.as_deref(),
             Some(result.certificate.sha256_fingerprint.as_str())
@@ -509,9 +539,14 @@ mod tests {
         let paths = resolve_internal_paths(Some(dir.path()));
         let mut runtime = InternalMicroOtterRuntime::new(paths);
 
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let policy = InternalMicroOtterPolicy {
             enabled: true,
-            port: 17984,
+            port,
             listen_addresses: vec!["127.0.0.1".to_string()],
             allowed_networks: vec!["127.0.0.0/8".to_string()],
             auth_mode: AuthMode::Password,
@@ -525,14 +560,58 @@ mod tests {
             exclude_fields: vec![],
         };
 
-        runtime.reconcile_policy(Some(&policy)).await;
+        assert!(runtime.reconcile_policy(Some(&policy)).await);
         assert!(runtime.is_running());
         assert_eq!(runtime.status().state, "running");
         assert_eq!(runtime.status().auth_mode.as_deref(), Some("password"));
         assert!(runtime.status().fingerprint.is_some());
 
-        runtime.reconcile_policy(None).await;
+        let fingerprint = runtime.status().fingerprint.clone();
+        assert!(!runtime.reconcile_policy(None).await);
+        assert!(runtime.is_running());
+        assert_eq!(runtime.status().fingerprint, fingerprint);
+
+        let missing_password = InternalMicroOtterPolicy {
+            password: None,
+            ..policy.clone()
+        };
+        assert!(!runtime.reconcile_policy(Some(&missing_password)).await);
+        assert!(runtime.is_running());
+        assert_eq!(runtime.status().auth_mode.as_deref(), Some("password"));
+        let password_path = runtime.paths().data_dir.join("password");
+        assert!(password_path.exists());
+
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cannot_bind = InternalMicroOtterPolicy {
+            port: occupied.local_addr().unwrap().port(),
+            password: Some("new-managed-password".to_string()),
+            ..policy.clone()
+        };
+        assert!(!runtime.reconcile_policy(Some(&cannot_bind)).await);
+        assert!(runtime.is_running());
+        assert_eq!(runtime.status().port, Some(port));
+        assert_eq!(
+            std::fs::read_to_string(&password_path).unwrap().trim(),
+            "managed-secret-password"
+        );
+
+        let switched = InternalMicroOtterPolicy {
+            auth_mode: AuthMode::None,
+            ..missing_password
+        };
+        assert!(runtime.reconcile_policy(Some(&switched)).await);
+        assert_eq!(runtime.status().auth_mode.as_deref(), Some("none"));
+        assert!(!password_path.exists());
+
+        assert!(runtime.reconcile_policy(Some(&policy)).await);
+        assert!(password_path.exists());
+        let disabled = InternalMicroOtterPolicy {
+            enabled: false,
+            ..policy
+        };
+        assert!(runtime.reconcile_policy(Some(&disabled)).await);
         assert!(!runtime.is_running());
         assert_eq!(runtime.status().state, "disabled");
+        assert!(!password_path.exists());
     }
 }

@@ -7,8 +7,8 @@
 //! object keys leak into Otter scan exports.
 
 use crate::contract::{
-    Device, NetworkInterface, Observation, Port, Source, mac_bytes, normalize_mac,
-    validate_micro_otter_inventory_json,
+    Device, NetworkInterface, Observation, Port, Source, is_secret_like_key, mac_bytes,
+    normalize_mac, validate_micro_otter_inventory_json,
 };
 use crate::discovery::expand_targets;
 use crate::profinet::CaptureInterface;
@@ -17,8 +17,10 @@ use micro_otter::client::{
     ClientAuth, ClientError, ClientTrustPolicy, DEFAULT_CLIENT_PORT, FetchOutcome,
     MicroOtterClient, MicroOtterClientConfig,
 };
+use micro_otter::config::{AuthMode as AdvertisedAuthMode, DEFAULT_AUTH_USERNAME};
 use micro_otter::inventory::{
-    InventoryDocument, NetworkInterface as MicroNetworkInterface, OsFamily,
+    CollectorState, InventoryDocument, InventorySection, NetworkInterface as MicroNetworkInterface,
+    OsFamily,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -38,7 +40,6 @@ pub const MAX_USERNAME_BYTES: usize = 512;
 pub const MAX_PASSWORD_BYTES: usize = 4_096;
 pub const MAX_PINNED_FINGERPRINTS: usize = 1_024;
 pub const MAX_TARGETS: usize = 1_024;
-const DEFAULT_USERNAME: &str = "otter";
 const MAX_TEXT_LEN: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,21 +425,25 @@ pub struct ProjectedInventory {
     pub warnings: Vec<String>,
 }
 
-/// Recursively removes object keys containing `community`, `password`, or `secret`
-/// (case-insensitive) from an inventory JSON tree to preserve Otter and OTserver's
-/// `rejectSecrets` export/import guardrails across `custom`, `overrides`, and open
-/// `security.*` sub-objects.
+pub(crate) fn inventory_last_success(status: &micro_otter::StatusResponse) -> Value {
+    Value::Object(
+        status
+            .collectors
+            .iter()
+            .filter_map(|(section, detail)| {
+                detail
+                    .last_success
+                    .map(|time| (section.to_string(), json!(time)))
+            })
+            .collect(),
+    )
+}
+
+/// Recursively removes the secret-like keys rejected by the scan export contract.
 pub fn sanitize_inventory_value(value: &mut Value) -> Vec<String> {
     let mut removed = Vec::new();
     sanitize_value_recursive(value, "", &mut removed);
     removed
-}
-
-fn is_secret_like_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    ["community", "password", "secret"]
-        .iter()
-        .any(|needle| lower.contains(needle))
 }
 
 fn sanitize_value_recursive(value: &mut Value, path: &str, removed: &mut Vec<String>) {
@@ -481,6 +486,30 @@ pub fn project_inventory(
     let stripped_paths = sanitize_inventory_value(&mut inventory_value);
     validate_micro_otter_inventory_json(&inventory_value)?;
 
+    // Keep retained values in the raw document, but only project current collector values.
+    let current = |section| {
+        matches!(
+            normalized.status.get(&section),
+            None | Some(CollectorState::Ok | CollectorState::Partial)
+        )
+    };
+    let network_current = current(InventorySection::Network);
+    let identity_current = current(InventorySection::Identity);
+    let hardware_current = current(InventorySection::Hardware);
+    let os_current = current(InventorySection::Os);
+    if !network_current {
+        normalized.network = None;
+    }
+    if !identity_current {
+        normalized.identity = None;
+    }
+    if !hardware_current {
+        normalized.hardware = None;
+    }
+    if !os_current {
+        normalized.os = None;
+    }
+
     let mut warnings = Vec::new();
     if !stripped_paths.is_empty() {
         warnings.push(format!(
@@ -499,37 +528,74 @@ pub fn project_inventory(
         .filter(|iface| !is_loopback_interface(iface))
         .collect();
 
-    let primary_iface = select_primary_interface(
-        &non_loopback,
-        ctx.preferred_interface,
-        ctx.target_ip,
-        ctx.known_mac,
-    );
-
-    let primary_mac = ctx
-        .known_mac
-        .and_then(valid_unicast_mac)
-        .or_else(|| {
-            primary_iface
-                .and_then(|iface| iface.mac.as_deref())
-                .and_then(valid_unicast_mac)
-        })
-        .or_else(|| ctx.fallback_source_mac.and_then(valid_unicast_mac))
-        .or_else(|| {
-            non_loopback
+    let (primary_iface, primary_mac) = if let Some(target) = ctx.target_ip {
+        let mut matches = non_loopback.iter().copied().filter(|iface| {
+            iface
+                .addresses
                 .iter()
-                .find_map(|iface| iface.mac.as_deref().and_then(valid_unicast_mac))
+                .any(|addr| addr.ip.parse() == Ok(target))
         });
+        let known_mac = ctx.known_mac.and_then(valid_unicast_mac);
+        let primary = matches.next().filter(|iface| {
+            matches.next().is_none()
+                && known_mac.as_ref().is_none_or(|known| {
+                    iface.mac.as_deref().and_then(valid_unicast_mac).as_ref() == Some(known)
+                })
+        });
+        let mac = primary.and_then(|iface| iface.mac.as_deref().and_then(valid_unicast_mac));
+        if mac.is_none() {
+            warnings.push(format!(
+                "Micro-Otter target {target} has no unique current interface with a matching unicast MAC."
+            ));
+        }
+        (primary, mac)
+    } else {
+        let fallback_mac = ctx.fallback_source_mac.and_then(valid_unicast_mac);
+        let primary = select_primary_interface(
+            &non_loopback,
+            ctx.preferred_interface,
+            fallback_mac.as_deref(),
+        );
+        let mac = primary
+            .and_then(|iface| iface.mac.as_deref().and_then(valid_unicast_mac))
+            .or(fallback_mac);
+        (primary, mac)
+    };
 
-    let (primary_ip, primary_netmask) =
-        resolve_primary_ipv4(primary_iface, &non_loopback, ctx.target_ip);
+    let mut address_counts = BTreeMap::new();
+    for iface in &non_loopback {
+        let addresses: BTreeSet<IpAddr> = iface
+            .addresses
+            .iter()
+            .filter_map(|addr| addr.ip.parse().ok())
+            .collect();
+        for address in addresses {
+            *address_counts.entry(address).or_insert(0_u32) += 1;
+        }
+    }
+    let unique_address = |ip: IpAddr| address_counts.get(&ip) == Some(&1);
+    let (mut primary_ip, mut primary_netmask) = resolve_primary_ipv4(primary_iface, ctx.target_ip);
+    if ctx.target_ip.is_none()
+        && primary_ip
+            .as_deref()
+            .and_then(|ip| ip.parse().ok())
+            .is_some_and(|ip| !unique_address(ip))
+    {
+        primary_ip = None;
+        primary_netmask = None;
+    }
     let primary_gateway = normalized
         .network
         .as_ref()
         .and_then(|net| net.default_gateways.as_ref())
         .and_then(|gws| {
+            let ip = primary_ip.as_deref()?.parse::<Ipv4Addr>().ok()?;
+            let mask = u32::from(primary_netmask.as_deref()?.parse::<Ipv4Addr>().ok()?);
             gws.iter()
-                .find(|gw| gw.parse::<Ipv4Addr>().is_ok())
+                .find(|gw| {
+                    gw.parse::<Ipv4Addr>()
+                        .is_ok_and(|gw| u32::from(gw) & mask == u32::from(ip) & mask)
+                })
                 .cloned()
         });
     let adapter_vendor = primary_mac
@@ -643,7 +709,9 @@ pub fn project_inventory(
             })
             .unwrap_or(std::env::consts::ARCH);
         raw.insert("architecture".into(), json!(arch));
-        raw.insert("adapterCount".into(), json!(non_loopback.len()));
+        if network_current {
+            raw.insert("adapterCount".into(), json!(non_loopback.len()));
+        }
         if let Some(identity) = &normalized.identity {
             insert_opt_raw(&mut raw, "fqdn", identity.fqdn.as_deref());
             insert_opt_raw(&mut raw, "productUuid", identity.smbios_uuid.as_deref());
@@ -687,10 +755,12 @@ pub fn project_inventory(
 
     let Some(mac_address) = primary_mac.clone() else {
         let mut unresolved_warnings = warnings;
-        unresolved_warnings.push(format!(
-            "{} could not determine a non-loopback unicast MAC address; recorded host observation as unresolved.",
-            ctx.source.label()
-        ));
+        if ctx.target_ip.is_none() {
+            unresolved_warnings.push(format!(
+                "{} could not determine a non-loopback unicast MAC address; recorded host observation as unresolved.",
+                ctx.source.label()
+            ));
+        }
         return Ok(ProjectedInventory {
             device: None,
             unresolved: Some(observation),
@@ -701,7 +771,12 @@ pub fn project_inventory(
 
     let mut mac_addresses = BTreeSet::new();
     mac_addresses.insert(mac_address.clone());
-    for iface in &non_loopback {
+    let bound_interfaces: Vec<_> = non_loopback
+        .iter()
+        .copied()
+        .filter(|iface| iface.mac.as_deref().and_then(valid_unicast_mac).is_some())
+        .collect();
+    for iface in &bound_interfaces {
         if let Some(mac) = iface.mac.as_deref().and_then(valid_unicast_mac) {
             mac_addresses.insert(mac);
         }
@@ -711,20 +786,26 @@ pub fn project_inventory(
     if let Some(ip) = &primary_ip {
         ip_addresses.insert(ip.clone());
     }
-    for iface in &non_loopback {
+    for iface in &bound_interfaces {
         for addr in &iface.addresses {
             if let Ok(parsed) = addr.ip.parse::<IpAddr>()
                 && !parsed.is_loopback()
+                && unique_address(parsed)
             {
                 ip_addresses.insert(parsed.to_string());
             }
         }
     }
 
-    let interfaces = non_loopback
+    let interfaces = bound_interfaces
         .iter()
         .map(|iface| {
-            micro_iface_to_otter_interface(iface, ctx.source.label(), ctx.capture_interfaces)
+            micro_iface_to_otter_interface(
+                iface,
+                ctx.source.label(),
+                ctx.capture_interfaces,
+                unique_address,
+            )
         })
         .collect();
 
@@ -768,26 +849,16 @@ fn is_loopback_interface(iface: &MicroNetworkInterface) -> bool {
 fn select_primary_interface<'a>(
     non_loopback: &[&'a MicroNetworkInterface],
     preferred_interface: Option<&str>,
-    target_ip: Option<Ipv4Addr>,
     known_mac: Option<&str>,
 ) -> Option<&'a MicroNetworkInterface> {
-    if let Some(target) = target_ip {
-        let target_str = target.to_string();
-        if let Some(found) = non_loopback
-            .iter()
-            .find(|iface| iface.addresses.iter().any(|addr| addr.ip == target_str))
-        {
-            return Some(*found);
-        }
+    if let Some(known) = known_mac {
+        return non_loopback.iter().copied().find(|iface| {
+            iface.mac.as_deref().and_then(valid_unicast_mac).as_deref() == Some(known)
+        });
     }
-    if let Some(preferred) = preferred_interface.filter(|name| !name.is_empty())
-        && let Some(found) = non_loopback.iter().find(|iface| iface.name == preferred)
-    {
-        return Some(*found);
-    }
-    if let Some(known) = known_mac.and_then(normalize_mac)
+    if let Some(preferred) = preferred_interface
         && let Some(found) = non_loopback.iter().find(|iface| {
-            iface.mac.as_deref().and_then(normalize_mac).as_deref() == Some(known.as_str())
+            iface.name == preferred && iface.mac.as_deref().and_then(valid_unicast_mac).is_some()
         })
     {
         return Some(*found);
@@ -806,33 +877,23 @@ fn select_primary_interface<'a>(
                 .copied()
                 .find(|iface| iface.mac.as_deref().and_then(valid_unicast_mac).is_some())
         })
-        .or_else(|| non_loopback.first().copied())
 }
 
 fn resolve_primary_ipv4(
     primary: Option<&MicroNetworkInterface>,
-    non_loopback: &[&MicroNetworkInterface],
     target_ip: Option<Ipv4Addr>,
 ) -> (Option<String>, Option<String>) {
     if let Some(target) = target_ip {
-        let target_str = target.to_string();
         let mask = primary
             .into_iter()
-            .chain(non_loopback.iter().copied())
             .flat_map(|iface| iface.addresses.iter())
-            .find(|addr| addr.ip == target_str)
+            .find(|addr| addr.ip.parse() == Ok(target))
             .and_then(|addr| prefix_len_to_netmask(addr.prefix));
-        return (Some(target_str), mask);
+        return (Some(target.to_string()), mask);
     }
-    if let Some((ip, mask)) = primary.and_then(first_ipv4) {
-        return (Some(ip), mask);
-    }
-    for iface in non_loopback {
-        if let Some((ip, mask)) = first_ipv4(iface) {
-            return (Some(ip), mask);
-        }
-    }
-    (None, None)
+    primary
+        .and_then(first_ipv4)
+        .map_or((None, None), |(ip, mask)| (Some(ip), mask))
 }
 
 fn first_ipv4(iface: &MicroNetworkInterface) -> Option<(String, Option<String>)> {
@@ -846,6 +907,7 @@ fn micro_iface_to_otter_interface(
     iface: &MicroNetworkInterface,
     source_label: &str,
     capture_interfaces: &[CaptureInterface],
+    unique_address: impl Fn(IpAddr) -> bool,
 ) -> NetworkInterface {
     let normalized_mac = iface.mac.as_deref().and_then(normalize_mac);
     let mut ip_addresses = Vec::new();
@@ -854,6 +916,7 @@ fn micro_iface_to_otter_interface(
     for addr in &iface.addresses {
         if let Ok(ip) = addr.ip.parse::<IpAddr>()
             && !ip.is_loopback()
+            && unique_address(ip)
         {
             if let IpAddr::V4(_) = ip
                 && ipv4_netmask.is_none()
@@ -1137,7 +1200,7 @@ fn resolve_auth_attempts(settings: &ProbeSettings) -> Result<Vec<(AuthMode, Clie
                         .as_deref()
                         .map(str::trim)
                         .filter(|u| !u.is_empty())
-                        .unwrap_or(DEFAULT_USERNAME)
+                        .unwrap_or(DEFAULT_AUTH_USERNAME)
                         .to_owned();
                     attempts.push((
                         AuthMode::Password,
@@ -1195,7 +1258,7 @@ fn resolve_auth_attempts(settings: &ProbeSettings) -> Result<Vec<(AuthMode, Clie
                                 .as_deref()
                                 .map(str::trim)
                                 .filter(|u| !u.is_empty())
-                                .unwrap_or(DEFAULT_USERNAME)
+                                .unwrap_or(DEFAULT_AUTH_USERNAME)
                                 .to_owned();
                             attempts.push((
                                 AuthMode::Password,
@@ -1254,7 +1317,7 @@ pub async fn query_target(
         };
     };
 
-    let attempts = match resolve_auth_attempts(settings) {
+    let mut attempts = match resolve_auth_attempts(settings) {
         Ok(attempts) => attempts,
         Err(detail) => {
             return QueryOutcome {
@@ -1271,10 +1334,20 @@ pub async fn query_target(
         }
     };
 
+    // A server requiring mTLS cannot serve even its root document before client authentication.
+    let legacy_mode = attempts.first().map(|(mode, _)| *mode);
+    if settings.auth_mode.is_none() {
+        attempts.sort_by_key(|(mode, _)| *mode != AuthMode::MtlsPq);
+    }
+    let available_modes: Vec<_> = attempts.iter().map(|(mode, _)| *mode).collect();
+    let mut required_mode = None;
+    let mut verified_root = false;
     let mut last_failure: Option<(&'static str, String)> = None;
-    let total_attempts = attempts.len();
 
-    for (index, (auth_mode, client_auth)) in attempts.into_iter().enumerate() {
+    for (auth_mode, client_auth) in attempts {
+        if required_mode.is_some_and(|required| auth_mode != required) {
+            continue;
+        }
         crate::traffic::wait().await;
         let mut config = MicroOtterClientConfig::new(
             target.to_string(),
@@ -1284,6 +1357,7 @@ pub async fn query_target(
         );
         config.connect_timeout = Duration::from_secs(connect_secs);
         config.request_timeout = Duration::from_secs(timeout_secs);
+        config.max_response_bytes = crate::scan_size::LIMITS.host_inventory_bytes;
         config.accept_gzip = true;
         config.validate_schema = true;
 
@@ -1303,6 +1377,57 @@ pub async fn query_target(
                 };
             }
         };
+
+        if !verified_root {
+            let advertised = match client.fetch_auth_requirement().await {
+                Ok(requirement) => requirement.map(|mode| match mode {
+                    AdvertisedAuthMode::None => AuthMode::None,
+                    AdvertisedAuthMode::Password => AuthMode::Password,
+                    AdvertisedAuthMode::MtlsPq => AuthMode::MtlsPq,
+                }),
+                Err(error) if is_no_response_error(&error) => {
+                    return QueryOutcome {
+                        status: ProbeStatus::NoResponse,
+                        endpoint: endpoint_label,
+                        timeout: timeout_label,
+                        stage: "connect",
+                        detail: sanitize_error_detail(&error.to_string()),
+                        device: None,
+                        unresolved: None,
+                        primary_mac: known_mac.and_then(valid_unicast_mac),
+                        warnings: Vec::new(),
+                    };
+                }
+                Err(error) => {
+                    let (stage, detail, retryable) = classify_client_error(&error, auth_mode);
+                    last_failure = Some((stage, detail));
+                    if retryable && auth_mode == AuthMode::MtlsPq {
+                        required_mode = Some(AuthMode::MtlsPq);
+                    } else {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            verified_root = true;
+            required_mode = advertised.or(required_mode).or(legacy_mode);
+            if let Some(advertised) = advertised
+                && (settings.auth_mode.is_some_and(|mode| mode != advertised)
+                    || !available_modes.contains(&advertised))
+            {
+                last_failure = Some((
+                    "authenticate",
+                    format!(
+                        "Micro-Otter requires {advertised} authentication, which is not configured for this target."
+                    ),
+                ));
+                break;
+            }
+            if required_mode != Some(auth_mode) {
+                continue;
+            }
+            crate::traffic::wait().await;
+        }
 
         match client.fetch_all(None, None).await {
             Ok(FetchOutcome::Modified { data, etag }) => {
@@ -1332,6 +1457,18 @@ pub async fn query_target(
                 extra_raw.insert("trustMode".into(), json!(trust_mode));
                 if let Some(etag) = etag.as_deref().and_then(clean_text) {
                     extra_raw.insert("etag".into(), json!(etag));
+                }
+                if let Some(etag) = etag.as_deref() {
+                    crate::traffic::wait().await;
+                    if let Ok(status) = client.fetch_status().await
+                        && status.etag == etag
+                        && status.agent.id == data.agent.id
+                    {
+                        extra_raw.insert(
+                            "microOtterLastSuccess".into(),
+                            inventory_last_success(&status),
+                        );
+                    }
                 }
 
                 let service_port = Port {
@@ -1427,7 +1564,7 @@ pub async fn query_target(
                 }
                 let (stage, detail, retryable) = classify_client_error(&error, auth_mode);
                 last_failure = Some((stage, detail));
-                if !retryable || index + 1 >= total_attempts {
+                if !retryable {
                     break;
                 }
             }
@@ -1936,10 +2073,20 @@ mod tests {
         };
         let outcome = query_target(Ipv4Addr::LOCALHOST, None, &none_settings).await;
         assert_eq!(outcome.status, ProbeStatus::Success, "{}", outcome.detail);
-        let device = outcome.device.expect("none-mode device");
-        assert_eq!(device.mac_address, "00:1B:1B:01:02:03");
-        assert_eq!(device.observations[0].raw["authMode"], json!("none"));
-        assert_eq!(device.observations[0].raw["trustMode"], json!("pin"));
+        let obs = outcome.unresolved.expect("none-mode loopback observation");
+        assert_eq!(obs.raw["authMode"], json!("none"));
+        assert_eq!(obs.raw["trustMode"], json!("pin"));
+        let strict_password = ProbeSettings {
+            auth_mode: Some(AuthMode::Password),
+            credentials: vec![Credential {
+                password: Some("configured-password".into()),
+                ..Credential::default()
+            }],
+            ..none_settings.clone()
+        };
+        let mismatch = query_target(Ipv4Addr::LOCALHOST, None, &strict_password).await;
+        assert_eq!(mismatch.status, ProbeStatus::Failure);
+        assert_eq!(mismatch.stage, "authenticate");
         none_handle.shutdown().await;
 
         // Closed port produces NoResponse (never fails scan).
@@ -2002,10 +2149,10 @@ mod tests {
         };
         let outcome = query_target(Ipv4Addr::LOCALHOST, None, &ok_settings).await;
         assert_eq!(outcome.status, ProbeStatus::Success, "{}", outcome.detail);
-        let device = outcome.device.expect("password-mode device");
-        assert_eq!(device.ports.len(), 1);
-        assert_eq!(device.ports[0].key, format!("tcp:{pw_port}"));
-        let obs = &device.observations[0];
+        let obs = outcome
+            .unresolved
+            .expect("password-mode loopback observation");
+        assert_eq!(obs.raw["listeners"][0]["port"], json!(pw_port));
         assert_eq!(obs.source, Source::MicroOtter);
         assert_eq!(obs.fields["hostname"], json!("hmi-node-01"));
         assert_eq!(obs.raw["authMode"], json!("password"));
@@ -2024,7 +2171,6 @@ mod tests {
         let pin_fail = query_target(Ipv4Addr::LOCALHOST, None, &bad_pin_settings).await;
         assert_eq!(pin_fail.status, ProbeStatus::Failure);
         assert_eq!(pin_fail.stage, "tls");
-        pw_handle.shutdown().await;
 
         // --- Test C: auth_mode = "mtls_pq" with ML-DSA-65 CA bundle trust ---
         let mtls_dir = temp.join("mtls");
@@ -2101,12 +2247,48 @@ mod tests {
             "{}",
             mtls_outcome.detail
         );
-        let mtls_device = mtls_outcome.device.expect("mtls device");
+        let obs = mtls_outcome.unresolved.expect("mTLS loopback observation");
+        assert_eq!(obs.raw["authMode"], json!("mtls_pq"));
+        assert_eq!(obs.raw["trustMode"], json!("ca"));
+
+        let mixed_credentials = vec![
+            Credential {
+                auth_mode: Some(AuthMode::Password),
+                password: Some(password.into()),
+                ..Credential::default()
+            },
+            mtls_settings.credentials[0].clone(),
+        ];
+        let mixed_password = ProbeSettings {
+            auth_mode: None,
+            credentials: mixed_credentials.clone(),
+            ..wrong_settings
+        };
+        let outcome = query_target(Ipv4Addr::LOCALHOST, None, &mixed_password).await;
+        assert_eq!(outcome.status, ProbeStatus::Success, "{}", outcome.detail);
         assert_eq!(
-            mtls_device.observations[0].raw["authMode"],
+            outcome.unresolved.unwrap().raw["authMode"],
+            json!("password")
+        );
+        pw_handle.shutdown().await;
+
+        let mixed_mtls = ProbeSettings {
+            auth_mode: None,
+            credentials: mixed_credentials,
+            ..mtls_settings
+        };
+        let outcome = query_target(Ipv4Addr::LOCALHOST, None, &mixed_mtls).await;
+        assert_eq!(outcome.status, ProbeStatus::Success, "{}", outcome.detail);
+        assert_eq!(
+            outcome.unresolved.unwrap().raw["authMode"],
             json!("mtls_pq")
         );
-        assert_eq!(mtls_device.observations[0].raw["trustMode"], json!("ca"));
+        let no_mtls = ProbeSettings {
+            auth_mode: Some(AuthMode::None),
+            ..mixed_mtls
+        };
+        let outcome = query_target(Ipv4Addr::LOCALHOST, None, &no_mtls).await;
+        assert_ne!(outcome.status, ProbeStatus::Success);
         mtls_handle.shutdown().await;
 
         let _ = std::fs::remove_dir_all(&temp);

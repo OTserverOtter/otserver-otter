@@ -388,15 +388,37 @@ fn validate_embedded_micro_otter_inventories(value: &Value) -> Result<(), String
     Ok(())
 }
 
+pub(crate) fn is_secret_like_key(key: &str) -> bool {
+    // SMB challenge bytes and OPC UA policy metadata are discovery evidence.
+    if matches!(
+        key,
+        "sessionResponseHex" | "userTokenPolicies" | "userTokenTypes"
+    ) {
+        return false;
+    }
+    let normalized = key.replace(['-', '_', '.', ' '], "").to_ascii_lowercase();
+    [
+        "apikey",
+        "clientkey",
+        "community",
+        "credential",
+        "hash",
+        "password",
+        "privatekey",
+        "salt",
+        "secret",
+        "session",
+        "token",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle))
+}
+
 fn reject_secrets(value: &Value, path: &str) -> Result<(), String> {
     match value {
         Value::Object(map) => {
             for (key, value) in map {
-                let lower = key.to_ascii_lowercase();
-                if ["community", "password", "secret"]
-                    .iter()
-                    .any(|needle| lower.contains(needle))
-                {
+                if is_secret_like_key(key) {
                     return Err(format!(
                         "Export contains a secret-like field at {path}/{key}."
                     ));
@@ -579,6 +601,30 @@ mod tests {
         assert!(reject_secrets(&json!({ "nested": [{ "password": "secret" }] }), "").is_err());
         assert!(reject_secrets(&json!([1, "safe"]), "").is_ok());
         assert_eq!(hex(&[0xaa, 0x01]), "AA01");
+    }
+
+    #[test]
+    fn shared_secret_fields_are_stripped_before_export_and_rejected_on_validation() {
+        let keys: Value = serde_json::from_str(include_str!(
+            "../contracts/otserver-scan-v2-secret-keys.json"
+        ))
+        .unwrap();
+        for (kind, names) in keys.as_object().unwrap() {
+            for name in names.as_array().unwrap() {
+                let name = name.as_str().unwrap();
+                let mut value = json!({"nested": [{(name): "sample"}]});
+                let original = value.clone();
+                let removed = crate::micro_otter::sanitize_inventory_value(&mut value);
+                assert!(reject_secrets(&value, "").is_ok());
+                if kind == "secret" {
+                    assert!(reject_secrets(&original, "").is_err(), "{name}");
+                    assert_eq!(removed, [format!("/nested/0/{name}")]);
+                } else {
+                    assert_eq!(value, original, "{name}");
+                    assert!(removed.is_empty());
+                }
+            }
+        }
     }
 
     #[test]

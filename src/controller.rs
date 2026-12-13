@@ -7,6 +7,9 @@ mod tests;
 
 use crate::{HttpOptions, ScanArgs, ScanOptions, ScannerConfig, resolve_scan, scan};
 use clap::Args;
+use otserver_otter::internal_micro_otter::{
+    InternalMicroOtterPolicy, InternalMicroOtterRuntime, InternalMicroOtterStatus,
+};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 #[derive(Args)]
@@ -154,7 +158,7 @@ struct ScannerReport {
     build_target: &'static str,
     os_version: String,
     binary_digest: String,
-    capabilities: [&'static str; 8],
+    capabilities: &'static [&'static str],
     interfaces: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     computer_name: Option<String>,
@@ -164,7 +168,7 @@ struct ScannerReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     passive_status: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    internal_micro_otter: Option<otserver_otter::internal_micro_otter::InternalMicroOtterStatus>,
+    internal_micro_otter: Option<InternalMicroOtterStatus>,
 }
 
 #[cfg(target_os = "linux")]
@@ -273,15 +277,17 @@ fn scanner_report() -> Result<ScannerReport, Error> {
         build_target: otserver_otter::update::BUILD_TARGET,
         os_version: os_version(),
         binary_digest: current_binary_digest()?,
-        capabilities: [
+        capabilities: &[
             "scan-v2",
             "controller-v1",
             "update-v1",
             "passive-v1",
             "self-report-v1",
             "self-report-v2",
+            "self-report-config-v1",
             "micro-otter-v1",
             "internal-micro-otter-v1",
+            "internal-micro-otter-lease-v1",
         ],
         interfaces,
         computer_name,
@@ -323,8 +329,6 @@ enum Poll {
         retry_after_seconds: u64,
         #[serde(default)]
         passive: Option<otserver_otter::passive::PassivePolicy>,
-        #[serde(default, rename = "internalMicroOtter")]
-        internal_micro_otter: Option<otserver_otter::internal_micro_otter::InternalMicroOtterPolicy>,
     },
     Run {
         run: Assignment,
@@ -336,6 +340,15 @@ enum Poll {
         #[serde(rename = "runID")]
         run_id: String,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PollResponse {
+    #[serde(flatten)]
+    action: Poll,
+    #[serde(flatten)]
+    embedded: EmbeddedPolicyResponse,
 }
 
 #[derive(Deserialize)]
@@ -363,6 +376,92 @@ struct Assignment {
 struct Heartbeat {
     cancel_requested: bool,
     lease_expires_at: Option<String>,
+    #[serde(flatten)]
+    embedded: EmbeddedPolicyResponse,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EmbeddedPolicyResponse {
+    internal_micro_otter: Option<Value>,
+    internal_micro_otter_lease: Option<Value>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EmbeddedPolicyLease {
+    revision: String,
+    expires_at: String,
+}
+
+#[derive(Clone)]
+struct EmbeddedPolicyRefresh {
+    policy: Option<InternalMicroOtterPolicy>,
+    lease: Option<(EmbeddedPolicyLease, Instant)>,
+}
+
+struct EmbeddedInventory {
+    refresh: watch::Sender<Option<EmbeddedPolicyRefresh>>,
+    status: watch::Receiver<(InternalMicroOtterStatus, Option<Instant>)>,
+    refresh_failed: AtomicBool,
+}
+
+impl EmbeddedInventory {
+    fn start(mut runtime: InternalMicroOtterRuntime) -> (Self, tokio::task::JoinHandle<()>) {
+        let (refresh, mut incoming) = watch::channel::<Option<EmbeddedPolicyRefresh>>(None);
+        let (outgoing, status) = watch::channel((runtime.status().clone(), None));
+        let worker = tokio::spawn(async move {
+            let mut applied: Option<(EmbeddedPolicyLease, Instant)> = None;
+            while incoming.changed().await.is_ok() {
+                let refresh = incoming.borrow_and_update().clone();
+                let Some(refresh) = refresh else { continue };
+                let accepted = if refresh
+                    .lease
+                    .as_ref()
+                    .is_some_and(|(_, deadline)| *deadline <= Instant::now())
+                {
+                    false
+                } else if let Some(policy) = &refresh.policy {
+                    runtime.reconcile_policy(Some(policy)).await
+                } else {
+                    matches!((&applied, &refresh.lease),
+                        (Some((previous, _)), Some((next, _))) if previous.revision == next.revision)
+                };
+                if accepted {
+                    applied = refresh.lease;
+                } else if runtime.status().state == "error" {
+                    // A failed rollback or disable cleanup cannot acknowledge an applied revision.
+                    applied = None;
+                }
+                let mut status = runtime.status().clone();
+                if let Some((lease, _)) = &applied {
+                    status.policy_revision = Some(lease.revision.clone());
+                    status.policy_expires_at = Some(lease.expires_at.clone());
+                }
+                status.policy_stale = Some(!accepted);
+                outgoing.send_replace((status, applied.as_ref().map(|(_, deadline)| *deadline)));
+            }
+            runtime.stop().await;
+        });
+        (
+            Self {
+                refresh,
+                status,
+                refresh_failed: AtomicBool::new(false),
+            },
+            worker,
+        )
+    }
+
+    fn report(&self) -> InternalMicroOtterStatus {
+        let (mut status, deadline) = self.status.borrow().clone();
+        status.policy_stale = Some(
+            status.policy_stale.unwrap_or(false)
+                || self.refresh_failed.load(Ordering::Relaxed)
+                || deadline.is_some_and(|deadline| deadline <= Instant::now()),
+        );
+        status
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -500,6 +599,7 @@ struct Api {
     // Server clock minus local clock in seconds, estimated from HTTP Date headers.
     clock_skew_seconds: std::sync::atomic::AtomicI64,
     retry_after_seconds: AtomicU64,
+    embedded: Option<EmbeddedInventory>,
 }
 
 fn base_url(input: &str) -> Result<Url, Error> {
@@ -624,6 +724,7 @@ impl Api {
             log: log::Log::default(),
             clock_skew_seconds: std::sync::atomic::AtomicI64::new(0),
             retry_after_seconds: AtomicU64::new(0),
+            embedded: None,
             client,
         })
     }
@@ -872,12 +973,15 @@ impl Api {
     }
 
     async fn heartbeat(&self, id: &str, progress: u8) -> Result<Instant, Error> {
-        let response: Heartbeat = self
-            .post(
-                &format!("api/otter/v1/runs/{id}/heartbeat"),
-                json!({"progress": progress}),
-            )
-            .await?;
+        let mut report = json!({"progress": progress});
+        if let Some(embedded) = &self.embedded {
+            report["internalMicroOtter"] = json!(embedded.report());
+        }
+        let response = self
+            .post(&format!("api/otter/v1/runs/{id}/heartbeat"), report)
+            .await;
+        let response: Heartbeat = self.embedded_response(response)?;
+        self.refresh_embedded(response.embedded);
         if response.cancel_requested {
             return Err(Error::Local("cancelled"));
         }
@@ -888,22 +992,78 @@ impl Api {
         )
     }
 
+    fn embedded_response<T>(&self, response: Result<T, Error>) -> Result<T, Error> {
+        if response.is_err()
+            && let Some(embedded) = &self.embedded
+        {
+            embedded.refresh_failed.store(true, Ordering::Relaxed);
+        }
+        response
+    }
+
+    fn refresh_embedded(&self, response: EmbeddedPolicyResponse) {
+        let Some(embedded) = &self.embedded else {
+            return;
+        };
+        let refresh = (|| {
+            let lease = match response.internal_micro_otter_lease {
+                Some(value) => {
+                    let lease: EmbeddedPolicyLease = serde_json::from_value(value).ok()?;
+                    if lease.revision.len() != 64
+                        || !lease.revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    {
+                        return None;
+                    }
+                    let server_now = OffsetDateTime::now_utc()
+                        + time::Duration::seconds(self.clock_skew_seconds.load(Ordering::Relaxed));
+                    let remaining =
+                        Duration::try_from(expires_at(&lease.expires_at).ok()? - server_now)
+                            .ok()?;
+                    let deadline = Instant::now().checked_add(remaining)?;
+                    Some((lease, deadline))
+                }
+                None => None,
+            };
+            let policy = match response.internal_micro_otter {
+                Some(value) => {
+                    // A missing enabled flag is not an explicit disable.
+                    value.get("enabled")?.as_bool()?;
+                    Some(serde_json::from_value(value).ok()?)
+                }
+                None if lease.is_some() => None,
+                None => return None,
+            };
+            Some(EmbeddedPolicyRefresh { policy, lease })
+        })();
+        embedded
+            .refresh_failed
+            .store(refresh.is_none(), Ordering::Relaxed);
+        if let Some(refresh) = refresh {
+            embedded.refresh.send_replace(Some(refresh));
+        }
+    }
+
     async fn upload(
         &self,
         id: &str,
         path: &std::path::Path,
         queued: bool,
     ) -> Result<crate::ImportDocument, Error> {
-        let data = tokio::fs::read(path)
-            .await
-            .map_err(|_| Error::Local("Could not read retained scan result."))?;
+        let file = crate::scan_upload_part(path).await.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                Error::Local(
+                    "Retained scan result exceeds the upload limit or is not a regular file.",
+                )
+            } else {
+                Error::Local("Could not read retained scan result.")
+            }
+        })?;
         let metadata = import_metadata(id, queued);
         let form = reqwest::multipart::Form::new()
             .text("_payload", metadata.to_string())
             .part(
                 "file",
-                reqwest::multipart::Part::bytes(data)
-                    .file_name("otserver-scan.json")
+                file.file_name("otserver-scan.json")
                     .mime_str("application/json")
                     .map_err(|_| Error::Invalid)?,
             );
@@ -2593,16 +2753,17 @@ async fn run_initialized(
     eprintln!("Polling controller.");
     let settings = state.settings.clone();
     let mut passive = PassiveSession::default();
-    let mut internal_micro_otter = otserver_otter::internal_micro_otter::InternalMicroOtterRuntime::new(
+    let runtime = InternalMicroOtterRuntime::new(
         otserver_otter::internal_micro_otter::resolve_internal_paths(Some(store.path())),
     );
+    let (embedded, embedded_worker) = EmbeddedInventory::start(runtime);
+    api.embedded = Some(embedded);
     loop {
-        let delay = match poll_once_with_internal(
+        let delay = match poll_once(
             &mut api,
             &store,
             &mut state,
             &mut passive,
-            Some(&mut internal_micro_otter),
             settings.poll_seconds,
             settings.file_credentials,
         )
@@ -2610,7 +2771,8 @@ async fn run_initialized(
         {
             Ok(delay) => delay,
             Err(error) => {
-                internal_micro_otter.stop().await;
+                api.embedded.take();
+                let _ = embedded_worker.await;
                 return Err(error);
             }
         };
@@ -2777,24 +2939,11 @@ pub(super) fn install_from_gui() -> Result<String, String> {
     install::install(None, true)
 }
 
-#[cfg(test)]
 async fn poll_once(
     api: &mut Api,
     store: &store::Store,
     state: &mut State,
     passive: &mut PassiveSession,
-    poll_seconds: u64,
-    file_credentials: bool,
-) -> Result<Duration, Error> {
-    poll_once_with_internal(api, store, state, passive, None, poll_seconds, file_credentials).await
-}
-
-async fn poll_once_with_internal(
-    api: &mut Api,
-    store: &store::Store,
-    state: &mut State,
-    passive: &mut PassiveSession,
-    internal_micro_otter: Option<&mut otserver_otter::internal_micro_otter::InternalMicroOtterRuntime>,
     poll_seconds: u64,
     file_credentials: bool,
 ) -> Result<Duration, Error> {
@@ -2826,19 +2975,16 @@ async fn poll_once_with_internal(
         }
         let mut report = scanner_report()?;
         passive.decorate_report(&mut report);
-        if let Some(runtime) = internal_micro_otter.as_deref() {
-            report.internal_micro_otter = Some(runtime.status().clone());
+        if let Some(embedded) = &api.embedded {
+            report.internal_micro_otter = Some(embedded.report());
         }
-        let poll: Poll = api.post("api/otter/v1/poll", json!(report)).await?;
-        match poll {
+        let poll: PollResponse = api.embedded_response(api.post("api/otter/v1/poll", json!(report)).await)?;
+        api.refresh_embedded(poll.embedded);
+        match poll.action {
             Poll::Idle {
                 retry_after_seconds,
                 passive: policy,
-                internal_micro_otter: internal_policy,
             } => {
-                if let Some(runtime) = internal_micro_otter {
-                    runtime.reconcile_policy(internal_policy.as_ref()).await;
-                }
                 if let Some(run) = &mut state.assignment {
                     run.phase = Phase::Terminal;
                 }

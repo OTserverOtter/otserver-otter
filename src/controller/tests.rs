@@ -778,6 +778,100 @@ fn poll_requires_a_supported_action_and_assignment_shape() {
     assert!(
         serde_json::from_value::<Poll>(json!({"action":"execute","credential":"secret"})).is_err()
     );
+    let response: PollResponse = serde_json::from_value(json!({
+        "action": "cancel",
+        "runID": "run1",
+        "internalMicroOtter": {"enabled": false},
+        "internalMicroOtterLease": {"revision": "a".repeat(64), "expiresAt": "2027-01-01T00:00:00Z"},
+    }))
+    .unwrap();
+    assert!(matches!(response.action, Poll::Cancel { .. }));
+    assert!(response.embedded.internal_micro_otter.is_some());
+    assert!(response.embedded.internal_micro_otter_lease.is_some());
+}
+
+#[tokio::test]
+async fn embedded_inventory_keeps_serving_through_expiry_and_heartbeat_outage() {
+    let store = PrivateStore::new();
+    let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let now = OffsetDateTime::now_utc();
+    let run_expiry = (now + time::Duration::minutes(30))
+        .format(&Rfc3339)
+        .unwrap();
+    let policy_expiry = (now + time::Duration::hours(1)).format(&Rfc3339).unwrap();
+    let revision = "a".repeat(64);
+    let disabled_revision = "b".repeat(64);
+    let old_policy = json!({
+        "enabled": true, "port": port, "listenAddresses": ["127.0.0.1"], "authMode": "none"
+    });
+    let (mut api, server) = server(vec![
+        (200, json!({
+            "cancelRequested": false, "leaseExpiresAt": run_expiry,
+            "internalMicroOtter": old_policy,
+            "internalMicroOtterLease": {"revision": revision, "expiresAt": policy_expiry},
+        })),
+        (503, json!({})),
+        (200, json!({
+            "cancelRequested": false, "leaseExpiresAt": run_expiry,
+            "internalMicroOtter": {},
+            "internalMicroOtterLease": {"revision": disabled_revision, "expiresAt": policy_expiry},
+        })),
+        (200, json!({
+            "cancelRequested": false, "leaseExpiresAt": run_expiry,
+            "internalMicroOtterLease": {"revision": revision, "expiresAt": policy_expiry},
+        })),
+        (200, json!({
+            "cancelRequested": false, "leaseExpiresAt": run_expiry,
+            "internalMicroOtter": {"enabled": false},
+            "internalMicroOtterLease": {"revision": disabled_revision, "expiresAt": policy_expiry},
+        })),
+    ]).await;
+    let runtime = InternalMicroOtterRuntime::new(
+        otserver_otter::internal_micro_otter::resolve_internal_paths(Some(&store.path)),
+    );
+    let (embedded, worker) = EmbeddedInventory::start(runtime);
+    let mut status = embedded.status.clone();
+    api.embedded = Some(embedded);
+
+    api.heartbeat("run1", 10).await.unwrap();
+    status.changed().await.unwrap();
+    assert_eq!(api.embedded.as_ref().unwrap().report().state, "running");
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3_601)).await;
+    assert_eq!(
+        api.embedded.as_ref().unwrap().report().policy_stale,
+        Some(true)
+    );
+    assert!(TcpListener::bind(("127.0.0.1", port)).await.is_err());
+    // Resume the normal clock for real HTTP I/O.
+    tokio::time::resume();
+    assert!(matches!(api.heartbeat("run1", 20).await, Err(Error::Retry)));
+    api.heartbeat("run1", 30).await.unwrap();
+    assert_eq!(
+        api.embedded.as_ref().unwrap().report().policy_revision,
+        Some(revision)
+    );
+    assert!(TcpListener::bind(("127.0.0.1", port)).await.is_err());
+
+    api.heartbeat("run1", 40).await.unwrap();
+    status.changed().await.unwrap();
+    assert_eq!(
+        api.embedded.as_ref().unwrap().report().policy_stale,
+        Some(false)
+    );
+    assert_eq!(api.embedded.as_ref().unwrap().report().state, "running");
+
+    api.heartbeat("run1", 50).await.unwrap();
+    status.changed().await.unwrap();
+    assert_eq!(api.embedded.as_ref().unwrap().report().state, "disabled");
+    assert!(TcpListener::bind(("127.0.0.1", port)).await.is_ok());
+    let requests = server.await.unwrap();
+    assert!(requests[2].contains("\"policyStale\":true"));
+    drop(api);
+    worker.await.unwrap();
 }
 
 #[test]
