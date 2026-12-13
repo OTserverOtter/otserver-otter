@@ -215,6 +215,10 @@ services:
 networks:
   ot_lab:
     driver: bridge
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
     ipam:
       config:
         - subnet: 172.30.0.0/24

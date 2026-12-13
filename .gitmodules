@@ -1,0 +1,3 @@
+[submodule "micro-otter"]
+	path = micro-otter
+	url = git@github.com:OTserverOtter/OTserver-micro-otter.git

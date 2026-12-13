@@ -4,7 +4,7 @@
 
 ### Read-only OT discovery for the [OTserver inventory](https://github.com/OTserverOtter/OTserver)
 
-Native ARP · PROFINET DCP · S7 · EtherNet/IP · BACnet · FINS · Beckhoff ADS · Fox · DNP3 · IEC 61850 · Modbus TCP · NetBIOS · SMB · RPC · HTTP/HTTPS · OPC UA · SNMP · LLDP · CDP
+Native ARP · PROFINET DCP · S7 · EtherNet/IP · BACnet · FINS · Beckhoff ADS · Fox · DNP3 · IEC 61850 · Modbus TCP · Micro-Otter · NetBIOS · SMB · RPC · HTTP/HTTPS · OPC UA · SNMP · LLDP · CDP
 
 [![Website](https://img.shields.io/badge/otserver.org-111111?logo=firefoxbrowser&logoColor=white)](https://otserver.org)
 [![codecov](https://codecov.io/gh/OTserverOtter/OTserver-otter/graph/badge.svg)](https://codecov.io/gh/OTserverOtter/OTserver-otter)
@@ -27,7 +27,7 @@ managed scanner.
 ## What it discovers
 
 Otter uses ARP, PROFINET, S7, EtherNet/IP, BACnet, Omron FINS, Beckhoff ADS, Niagara Fox, DNP3,
-IEC 61850, Modbus TCP, NetBIOS, SMB, RPC, HTTP/HTTPS, OPC UA, SNMP, LLDP, and CDP to collect identity and network
+IEC 61850, Modbus TCP, Micro-Otter, NetBIOS, SMB, RPC, HTTP/HTTPS, OPC UA, SNMP, LLDP, and CDP to collect identity and network
 evidence.
 
 Discovery uses fixed, read-only requests. Otter does not change device configuration, run exploits,
@@ -44,6 +44,14 @@ PROFINET record reads use read-only DCE/RPC implicit reads after DCP discovery. 
 identity, device-level diagnosis and maintenance evidence, and DAP port link/statistics evidence.
 Use `--disable-pn-epm` or `disablePnEpm` to skip PNIO EPM and record reads while keeping DCP enabled.
 Optional diagnosis and port records that a device does not expose are informational, not scan failures.
+
+### Host self-report and Micro-Otter endpoint inventory
+
+- **Self-report (`--self-report` / `selfReport`)**: Disabled by default. When enabled, Otter uses the
+  embedded [OTserver Micro-Otter](https://github.com/OTserverOtter/OTserver-micro-otter) library to
+  collect full local host inventory (`identity`, `hardware`, `os`, `network`, `software`, `security`)
+- **Remote Micro-Otter discovery (`--micro-otter` / `microOtter`)**: Disabled by default. Queries
+  Micro-Otter agents
 
 ## Quick start
 
@@ -187,9 +195,10 @@ platform details, and troubleshooting constraints.
 
 ## Development
 
-Build from source with Rust:
+Build from source with Rust (initialize the `micro-otter` submodule recursively):
 
 ```bash
+git submodule update --init --recursive
 cargo build --locked --release
 ```
 

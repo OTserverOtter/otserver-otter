@@ -96,6 +96,7 @@ pub enum Source {
     Https,
     Iec61850,
     Lldp,
+    MicroOtter,
     ModbusTcp,
     Netbios,
     NiagaraFox,
@@ -122,6 +123,7 @@ impl Source {
             Self::Https => "https",
             Self::Iec61850 => "iec61850",
             Self::Lldp => "lldp",
+            Self::MicroOtter => "micro-otter",
             Self::ModbusTcp => "modbus-tcp",
             Self::Netbios => "netbios",
             Self::NiagaraFox => "niagara-fox",
@@ -244,6 +246,21 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02X}")).collect()
 }
 
+pub(crate) fn normalize_device_macs(device: &mut Device) {
+    let Some(mac) = normalize_mac(&device.mac_address) else {
+        return;
+    };
+    device.mac_address = mac.clone();
+    device.mac_addresses = device
+        .mac_addresses
+        .iter()
+        .filter_map(|value| normalize_mac(value))
+        .chain(std::iter::once(mac))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+}
+
 pub fn merge_devices(devices: Vec<Device>) -> Vec<Device> {
     let mut merged = BTreeMap::<String, Device>::new();
     let mut retained = Vec::new();
@@ -256,8 +273,7 @@ pub fn merge_devices(devices: Vec<Device>) -> Vec<Device> {
         };
         device.mac_address = mac.clone();
         let target = merged.entry(mac.clone()).or_insert_with(|| Device {
-            mac_address: mac.clone(),
-            mac_addresses: vec![mac],
+            mac_address: mac,
             ..Device::default()
         });
         target.mac_addresses.append(&mut device.mac_addresses);
@@ -267,13 +283,7 @@ pub fn merge_devices(devices: Vec<Device>) -> Vec<Device> {
         target.ports.append(&mut device.ports);
     }
     for device in merged.values_mut() {
-        device.mac_addresses = device
-            .mac_addresses
-            .iter()
-            .filter_map(|value| normalize_mac(value))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        normalize_device_macs(device);
         device.ip_addresses.sort();
         device.ip_addresses.dedup();
     }
@@ -328,29 +338,95 @@ pub fn validate(scan: &ScanExport) -> Result<(), String> {
     validate_json(&value)
 }
 
+pub fn validate_micro_otter_inventory_json(value: &Value) -> Result<(), String> {
+    micro_otter::validate_inventory_value(value).map_err(|error| {
+        format!("Embedded microOtterInventory does not match inventory-v1.schema.json: {error}")
+    })
+}
+
 pub fn validate_json(value: &Value) -> Result<(), String> {
-    let schema: Value =
-        serde_json::from_str(include_str!("../contracts/otserver-scan-v2.schema.json"))
-            .map_err(|error| format!("Invalid canonical scan schema: {error}"))?;
-    let validator = jsonschema::draft202012::options()
-        .should_validate_formats(true)
-        .build(&schema)
-        .map_err(|error| format!("Invalid canonical scan schema: {error}"))?;
+    static SCAN_VALIDATOR: std::sync::OnceLock<Result<jsonschema::Validator, String>> =
+        std::sync::OnceLock::new();
+    let validator = SCAN_VALIDATOR
+        .get_or_init(|| {
+            let schema: Value =
+                serde_json::from_str(include_str!("../contracts/otserver-scan-v2.schema.json"))
+                    .map_err(|error| format!("Invalid canonical scan schema: {error}"))?;
+            jsonschema::draft202012::options()
+                .should_validate_formats(true)
+                .build(&schema)
+                .map_err(|error| format!("Invalid canonical scan schema: {error}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
     validator
         .validate(value)
         .map_err(|error| format!("Scan export does not match the canonical schema: {error}"))?;
+    validate_embedded_micro_otter_inventories(value)?;
     reject_secrets(value, "")
+}
+
+fn validate_embedded_micro_otter_inventories(value: &Value) -> Result<(), String> {
+    if let Some(devices) = value.get("devices").and_then(Value::as_array) {
+        for device in devices {
+            if let Some(observations) = device.get("observations").and_then(Value::as_array) {
+                for observation in observations {
+                    if let Some(inventory) = observation
+                        .get("raw")
+                        .and_then(Value::as_object)
+                        .and_then(|raw| raw.get("microOtterInventory"))
+                    {
+                        validate_micro_otter_inventory_json(inventory)?;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(unresolved) = value.get("unresolved").and_then(Value::as_array) {
+        for observation in unresolved {
+            if let Some(inventory) = observation
+                .get("raw")
+                .and_then(Value::as_object)
+                .and_then(|raw| raw.get("microOtterInventory"))
+            {
+                validate_micro_otter_inventory_json(inventory)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_secret_like_key(key: &str) -> bool {
+    // SMB challenge bytes and OPC UA policy metadata are discovery evidence.
+    if matches!(
+        key,
+        "sessionResponseHex" | "userTokenPolicies" | "userTokenTypes"
+    ) {
+        return false;
+    }
+    let normalized = key.replace(['-', '_', '.', ' '], "").to_ascii_lowercase();
+    [
+        "apikey",
+        "clientkey",
+        "community",
+        "credential",
+        "hash",
+        "password",
+        "privatekey",
+        "salt",
+        "secret",
+        "session",
+        "token",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle))
 }
 
 fn reject_secrets(value: &Value, path: &str) -> Result<(), String> {
     match value {
         Value::Object(map) => {
             for (key, value) in map {
-                let lower = key.to_ascii_lowercase();
-                if ["community", "password", "secret"]
-                    .iter()
-                    .any(|needle| lower.contains(needle))
-                {
+                if is_secret_like_key(key) {
                     return Err(format!(
                         "Export contains a secret-like field at {path}/{key}."
                     ));
@@ -536,6 +612,30 @@ mod tests {
     }
 
     #[test]
+    fn shared_secret_fields_are_stripped_before_export_and_rejected_on_validation() {
+        let keys: Value = serde_json::from_str(include_str!(
+            "../contracts/otserver-scan-v2-secret-keys.json"
+        ))
+        .unwrap();
+        for (kind, names) in keys.as_object().unwrap() {
+            for name in names.as_array().unwrap() {
+                let name = name.as_str().unwrap();
+                let mut value = json!({"nested": [{(name): "sample"}]});
+                let original = value.clone();
+                let removed = crate::micro_otter::sanitize_inventory_value(&mut value);
+                assert!(reject_secrets(&value, "").is_ok());
+                if kind == "secret" {
+                    assert!(reject_secrets(&original, "").is_err(), "{name}");
+                    assert_eq!(removed, [format!("/nested/0/{name}")]);
+                } else {
+                    assert_eq!(value, original, "{name}");
+                    assert!(removed.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rejects_configured_credential_values_under_benign_keys() {
         let mut scan = export(vec![Device {
             mac_address: "00:1A:2B:3C:4D:5E".into(),
@@ -640,6 +740,93 @@ mod tests {
     }
 
     #[test]
+    fn micro_otter_observation_and_embedded_inventory_validate_against_schemas() {
+        let mut scan = export(vec![]);
+        let valid_inventory = json!({
+            "schema": "micro-otter.inventory",
+            "schema_version": 1,
+            "agent": {
+                "version": "0.1.0",
+                "id": "550e8400-e29b-41d4-a716-446655440000"
+            },
+            "identity": {
+                "hostname": "plant-host-01"
+            },
+            "status": {
+                "identity": "ok"
+            }
+        });
+        scan.unresolved.push(Observation {
+            source: Source::MicroOtter,
+            fields: BTreeMap::from([("hostname".into(), json!("plant-host-01"))]),
+            raw: json!({
+                "observationId": "550e8400-e29b-41d4-a716-446655440001",
+                "subject": { "kind": "endpoint", "ipAddress": "192.0.2.10" },
+                "microOtterInventory": valid_inventory
+            }),
+            ..observation()
+        });
+        validate(&scan).unwrap();
+        let value = serde_json::to_value(&scan).unwrap();
+        let source = &value["unresolved"][0]["source"];
+        assert_eq!(source, "micro-otter");
+        let schema: Value =
+            serde_json::from_str(include_str!("../contracts/otserver-scan-v2.schema.json"))
+                .unwrap();
+        assert!(
+            schema["$defs"]["observation"]["properties"]["source"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(source)
+        );
+        let restored: ScanExport = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.unresolved[0].source, Source::MicroOtter);
+
+        // Invalid embedded inventory in unresolved (unknown top-level property rejected by inventory-v1.schema.json)
+        let mut invalid_scan = scan.clone();
+        invalid_scan.unresolved[0].raw["microOtterInventory"]["unexpectedField"] = json!(true);
+        let err = validate(&invalid_scan).unwrap_err();
+        assert!(
+            err.contains("inventory-v1.schema.json"),
+            "unexpected error: {err}"
+        );
+
+        // Invalid embedded inventory inside devices[].observations[] is also rejected
+        let mut invalid_device_scan = scan.clone();
+        let mut bad_raw = invalid_device_scan.unresolved[0].raw.clone();
+        bad_raw["microOtterInventory"]["unexpectedField"] = json!(true);
+        invalid_device_scan.unresolved.clear();
+        invalid_device_scan.devices.push(Device {
+            mac_address: "00:11:22:33:44:55".into(),
+            mac_addresses: vec!["00:11:22:33:44:55".into()],
+            ip_addresses: vec!["192.0.2.10".into()],
+            observations: vec![Observation {
+                source: Source::MicroOtter,
+                observed_at: "2026-12-12T12:00:00Z".into(),
+                ip_address: Some("192.0.2.10".into()),
+                mac_address: Some("00:11:22:33:44:55".into()),
+                fields: BTreeMap::new(),
+                raw: bad_raw,
+                warnings: Vec::new(),
+            }],
+            ..Device::default()
+        });
+        let err = validate(&invalid_device_scan).unwrap_err();
+        assert!(
+            err.contains("inventory-v1.schema.json"),
+            "unexpected error: {err}"
+        );
+
+        // normalize_device_macs leaves a device with an invalid primary MAC untouched
+        let mut bad_device = Device {
+            mac_address: "not-a-mac".into(),
+            ..Device::default()
+        };
+        normalize_device_macs(&mut bad_device);
+        assert_eq!(bad_device.mac_address, "not-a-mac");
+    }
+
+    #[test]
     fn labels_all_sources_and_discards_invalid_merge_identities() {
         let labels = [
             Source::Arp,
@@ -649,6 +836,7 @@ mod tests {
             Source::EthernetIp,
             Source::Iec61850,
             Source::Lldp,
+            Source::MicroOtter,
             Source::ModbusTcp,
             Source::Netbios,
             Source::NiagaraFox,
@@ -665,11 +853,12 @@ mod tests {
         assert_eq!(labels[0], "arp");
         assert_eq!(labels[2], "dnp3");
         assert_eq!(labels[3], "cdp");
-        assert_eq!(labels[7], "modbus-tcp");
-        assert_eq!(labels[8], "netbios");
-        assert_eq!(labels[11], "opc-ua");
-        assert_eq!(labels[15], "self-report");
-        assert_eq!(labels[17], "unknown");
+        assert_eq!(labels[7], "micro-otter");
+        assert_eq!(labels[8], "modbus-tcp");
+        assert_eq!(labels[9], "netbios");
+        assert_eq!(labels[12], "opc-ua");
+        assert_eq!(labels[16], "self-report");
+        assert_eq!(labels[18], "unknown");
         let devices = merge_devices(vec![
             Device {
                 mac_address: "invalid".into(),

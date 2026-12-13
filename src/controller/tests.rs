@@ -392,7 +392,9 @@ fn scanner_report_bounds_adapter_and_address_inventory() {
     assert!(report.os_version.len() <= 256);
     assert_eq!(json["osVersion"].as_str(), Some(report.os_version.as_str()));
     assert!(
-        report.capabilities.contains(&"self-report-v1"),
+        report.capabilities.contains(&"self-report-v1")
+            && report.capabilities.contains(&"self-report-v2")
+            && report.capabilities.contains(&"micro-otter-v1"),
         "{:?}",
         report.capabilities
     );
@@ -776,6 +778,100 @@ fn poll_requires_a_supported_action_and_assignment_shape() {
     assert!(
         serde_json::from_value::<Poll>(json!({"action":"execute","credential":"secret"})).is_err()
     );
+    let response: PollResponse = serde_json::from_value(json!({
+        "action": "cancel",
+        "runID": "run1",
+        "internalMicroOtter": {"enabled": false},
+        "internalMicroOtterLease": {"revision": "a".repeat(64), "expiresAt": "2027-01-01T00:00:00Z"},
+    }))
+    .unwrap();
+    assert!(matches!(response.action, Poll::Cancel { .. }));
+    assert!(response.embedded.internal_micro_otter.is_some());
+    assert!(response.embedded.internal_micro_otter_lease.is_some());
+}
+
+#[tokio::test]
+async fn embedded_inventory_keeps_serving_through_expiry_and_heartbeat_outage() {
+    let store = PrivateStore::new();
+    let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let now = OffsetDateTime::now_utc();
+    let run_expiry = (now + time::Duration::minutes(30))
+        .format(&Rfc3339)
+        .unwrap();
+    let policy_expiry = (now + time::Duration::hours(1)).format(&Rfc3339).unwrap();
+    let revision = "a".repeat(64);
+    let disabled_revision = "b".repeat(64);
+    let old_policy = json!({
+        "enabled": true, "port": port, "listenAddresses": ["127.0.0.1"], "authMode": "none"
+    });
+    let (mut api, server) = server(vec![
+        (200, json!({
+            "cancelRequested": false, "leaseExpiresAt": run_expiry,
+            "internalMicroOtter": old_policy,
+            "internalMicroOtterLease": {"revision": revision, "expiresAt": policy_expiry},
+        })),
+        (503, json!({})),
+        (200, json!({
+            "cancelRequested": false, "leaseExpiresAt": run_expiry,
+            "internalMicroOtter": {},
+            "internalMicroOtterLease": {"revision": disabled_revision, "expiresAt": policy_expiry},
+        })),
+        (200, json!({
+            "cancelRequested": false, "leaseExpiresAt": run_expiry,
+            "internalMicroOtterLease": {"revision": revision, "expiresAt": policy_expiry},
+        })),
+        (200, json!({
+            "cancelRequested": false, "leaseExpiresAt": run_expiry,
+            "internalMicroOtter": {"enabled": false},
+            "internalMicroOtterLease": {"revision": disabled_revision, "expiresAt": policy_expiry},
+        })),
+    ]).await;
+    let runtime = InternalMicroOtterRuntime::new(
+        otserver_otter::internal_micro_otter::resolve_internal_paths(Some(&store.path)),
+    );
+    let (embedded, worker) = EmbeddedInventory::start(runtime);
+    let mut status = embedded.status.clone();
+    api.embedded = Some(embedded);
+
+    api.heartbeat("run1", 10).await.unwrap();
+    status.changed().await.unwrap();
+    assert_eq!(api.embedded.as_ref().unwrap().report().state, "running");
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3_601)).await;
+    assert_eq!(
+        api.embedded.as_ref().unwrap().report().policy_stale,
+        Some(true)
+    );
+    assert!(TcpListener::bind(("127.0.0.1", port)).await.is_err());
+    // Resume the normal clock for real HTTP I/O.
+    tokio::time::resume();
+    assert!(matches!(api.heartbeat("run1", 20).await, Err(Error::Retry)));
+    api.heartbeat("run1", 30).await.unwrap();
+    assert_eq!(
+        api.embedded.as_ref().unwrap().report().policy_revision,
+        Some(revision)
+    );
+    assert!(TcpListener::bind(("127.0.0.1", port)).await.is_err());
+
+    api.heartbeat("run1", 40).await.unwrap();
+    status.changed().await.unwrap();
+    assert_eq!(
+        api.embedded.as_ref().unwrap().report().policy_stale,
+        Some(false)
+    );
+    assert_eq!(api.embedded.as_ref().unwrap().report().state, "running");
+
+    api.heartbeat("run1", 50).await.unwrap();
+    status.changed().await.unwrap();
+    assert_eq!(api.embedded.as_ref().unwrap().report().state, "disabled");
+    assert!(TcpListener::bind(("127.0.0.1", port)).await.is_ok());
+    let requests = server.await.unwrap();
+    assert!(requests[2].contains("\"policyStale\":true"));
+    drop(api);
+    worker.await.unwrap();
 }
 
 #[test]
@@ -960,7 +1056,17 @@ fn configuration_maps_profile_options_and_separate_credentials() {
     job.configuration["adsSourceNetId"] = json!("192.0.2.2.1.1");
     job.configuration["adsTargetNetIds"] = json!({"192.0.2.10": "10.0.0.10.1.1"});
     job.configuration["adsPorts"] = json!([851, 801]);
-    job.credentials = json!({"snmp":[{"version":"3","username":"inventory"}],"opcuaCredentials":[{"username":"reader","password":"secret"}]});
+    job.configuration["microOtter"] = json!(true);
+    job.configuration["microOtterPort"] = json!(7984);
+    job.configuration["microOtterAuthMode"] = json!("password");
+    job.configuration["microOtterTargets"] = json!(["192.0.2.10"]);
+    job.configuration["microOtterTimeoutSeconds"] = json!(15);
+    job.configuration["microOtterPinnedFingerprints"] = json!({"192.0.2.10": "aa".repeat(32)});
+    job.credentials = json!({
+        "snmp":[{"version":"3","username":"inventory"}],
+        "opcuaCredentials":[{"username":"reader","password":"secret"}],
+        "microOtterCredentials":[{"authMode":"password","username":"otter","password":"micro-password-123"}]
+    });
     let config = mapped_config(&job, &api, &scanner()).unwrap();
     let options = resolve_scan(ScanArgs::default(), config, None).unwrap();
     assert!(
@@ -988,6 +1094,32 @@ fn configuration_maps_profile_options_and_separate_credentials() {
     );
     assert_eq!(options.ads.ams_ports, [851, 801]);
     assert_eq!(options.snmp[0].username.as_deref(), Some("inventory"));
+    assert!(options.micro_otter.enabled);
+    assert_eq!(options.micro_otter.port, 7984);
+    assert_eq!(
+        options.micro_otter.auth_mode,
+        Some(otserver_otter::micro_otter::AuthMode::Password)
+    );
+    assert_eq!(options.micro_otter.targets, vec!["192.0.2.10"]);
+    assert_eq!(options.micro_otter.timeout_seconds, 15);
+    assert_eq!(options.micro_otter.credentials.len(), 1);
+
+    // Enabling microOtter without explicit CA/pin trust config is allowed (uses unpinned PQ-TLS).
+    let mut unpinned_trust = assignment(&api);
+    unpinned_trust.configuration["microOtter"] = json!(true);
+    let unpinned_config = mapped_config(&unpinned_trust, &api, &scanner()).unwrap();
+    let unpinned_options = resolve_scan(ScanArgs::default(), unpinned_config, None).unwrap();
+    assert!(unpinned_options.micro_otter.enabled);
+    assert!(!unpinned_options.micro_otter.has_trust_config());
+
+    // Fail-closed: microOtterCredentials smuggled in configuration without credentials blob is ignored/rejected.
+    let mut smuggled = assignment(&api);
+    smuggled.configuration["microOtter"] = json!(true);
+    smuggled.configuration["microOtterAuthMode"] = json!("password");
+    smuggled.configuration["microOtterPinnedFingerprints"] = json!({"*": "aa".repeat(32)});
+    smuggled.configuration["microOtterCredentials"] =
+        json!([{"authMode":"password","password":"smuggled-password"}]);
+    assert!(mapped_config(&smuggled, &api, &scanner()).is_err());
 
     let mut standalone_modbus = assignment(&api);
     standalone_modbus.configuration["noModbusTcp"] = json!(true);
@@ -2756,4 +2888,289 @@ fn managed_profile_limits_reject_oversized_and_malformed_values() {
         job.credentials = credentials;
         assert!(mapped_config(&job, &api, &scanner()).is_err());
     }
+}
+
+#[test]
+fn managed_mtls_without_explicit_credentials_generates_scanner_client_cert() {
+    let api = Api::new(
+        base_url("https://otserver.example").unwrap(),
+        &HttpOptions::default(),
+    )
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "otter-controller-mtls-cert-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut job = assignment(&api);
+    job.configuration["microOtter"] = json!(true);
+    job.configuration["microOtterAuthMode"] = json!("mtls_pq");
+    job.credentials = json!({});
+
+    // Without state_dir, missing mTLS credentials still fail closed.
+    assert!(mapped_config(&job, &api, &scanner()).is_err());
+
+    // With state_dir, scanner auto-generates and loads its managed ML-DSA-65 client cert.
+    let config = mapped_config_with_state_dir(&job, &api, &scanner(), Some(&dir)).unwrap();
+    let creds = config
+        .micro_otter_credentials
+        .expect("scanner-managed mTLS credential")
+        .to_vec();
+    assert_eq!(creds.len(), 1);
+    assert_eq!(
+        creds[0].auth_mode,
+        Some(otserver_otter::micro_otter::AuthMode::MtlsPq)
+    );
+    assert!(
+        creds[0]
+            .client_cert_pem
+            .as_deref()
+            .unwrap()
+            .contains("BEGIN CERTIFICATE")
+    );
+    assert!(
+        creds[0]
+            .client_key_pem
+            .as_deref()
+            .unwrap()
+            .contains("BEGIN PRIVATE KEY")
+    );
+
+    let inspected = otserver_otter::micro_otter::inspect_managed_client_cert(&dir);
+    assert_eq!(inspected.state, "ready");
+
+    // When an explicit mTLS credential is already supplied, scanner does not overwrite it.
+    let mut explicit_job = assignment(&api);
+    explicit_job.configuration["microOtter"] = json!(true);
+    explicit_job.configuration["microOtterAuthMode"] = json!("mtls_pq");
+    explicit_job.credentials = json!({
+        "microOtterCredentials": [{
+            "authMode": "mtls_pq",
+            "clientCertPem": creds[0].client_cert_pem,
+            "clientKeyPem": creds[0].client_key_pem,
+        }]
+    });
+    let explicit_cfg =
+        mapped_config_with_state_dir(&explicit_job, &api, &scanner(), Some(&dir)).unwrap();
+    assert_eq!(
+        explicit_cfg.micro_otter_credentials.unwrap().to_vec().len(),
+        1
+    );
+
+    // bounded_secret permits PEM values up to MAX_PEM_BYTES and rejects oversized PEMs
+    assert!(bounded_secret(
+        "clientCertPem",
+        &json!("x".repeat(otserver_otter::micro_otter::MAX_PEM_BYTES))
+    ));
+    assert!(!bounded_secret(
+        "clientCertPem",
+        &json!("x".repeat(otserver_otter::micro_otter::MAX_PEM_BYTES + 1))
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn embedded_policy_refresh_and_upload_errors_are_handled_safely() {
+    let store = PrivateStore::new();
+    let (mut api, _server) = server(vec![]).await;
+    let runtime = InternalMicroOtterRuntime::new(
+        otserver_otter::internal_micro_otter::resolve_internal_paths(Some(&store.path)),
+    );
+    let (embedded, worker) = EmbeddedInventory::start(runtime);
+    api.embedded = Some(embedded);
+
+    // Missing both policy and lease marks refresh_failed
+    api.refresh_embedded(EmbeddedPolicyResponse {
+        internal_micro_otter: None,
+        internal_micro_otter_lease: None,
+    });
+    assert_eq!(
+        api.embedded.as_ref().unwrap().report().policy_stale,
+        Some(true)
+    );
+
+    // Invalid revision hex length marks refresh_failed
+    api.refresh_embedded(EmbeddedPolicyResponse {
+        internal_micro_otter: Some(json!({"enabled": false})),
+        internal_micro_otter_lease: Some(json!({
+            "revision": "short",
+            "expiresAt": "2030-01-01T00:00:00Z"
+        })),
+    });
+    assert_eq!(
+        api.embedded.as_ref().unwrap().report().policy_stale,
+        Some(true)
+    );
+
+    // Already-expired lease marks refresh_failed
+    api.refresh_embedded(EmbeddedPolicyResponse {
+        internal_micro_otter: Some(json!({"enabled": false})),
+        internal_micro_otter_lease: Some(json!({
+            "revision": "a".repeat(64),
+            "expiresAt": "2000-01-01T00:00:00Z"
+        })),
+    });
+    assert_eq!(
+        api.embedded.as_ref().unwrap().report().policy_stale,
+        Some(true)
+    );
+
+    // Policy without lease still reconciles cleanly
+    let mut status_rx = api.embedded.as_ref().unwrap().status.clone();
+    api.refresh_embedded(EmbeddedPolicyResponse {
+        internal_micro_otter: Some(json!({"enabled": false})),
+        internal_micro_otter_lease: None,
+    });
+    status_rx.changed().await.unwrap();
+    assert_eq!(api.embedded.as_ref().unwrap().report().state, "disabled");
+
+    // Failed disable cleanup (password path is a directory) clears applied revision
+    let pw_dir = store.path.join("micro-otter").join("data").join("password");
+    std::fs::create_dir_all(&pw_dir).unwrap();
+    api.refresh_embedded(EmbeddedPolicyResponse {
+        internal_micro_otter: Some(json!({"enabled": false})),
+        internal_micro_otter_lease: Some(json!({
+            "revision": "c".repeat(64),
+            "expiresAt": (OffsetDateTime::now_utc() + time::Duration::hours(1))
+                .format(&Rfc3339)
+                .unwrap()
+        })),
+    });
+    status_rx.changed().await.unwrap();
+    let report = api.embedded.as_ref().unwrap().report();
+    assert_eq!(report.state, "error");
+    assert_eq!(report.policy_revision, None);
+    assert_eq!(report.policy_stale, Some(true));
+    std::fs::remove_dir_all(&pw_dir).unwrap();
+
+    // Direct worker expired-deadline refresh is rejected
+    api.embedded
+        .as_ref()
+        .unwrap()
+        .refresh
+        .send_replace(Some(EmbeddedPolicyRefresh {
+            policy: Some(InternalMicroOtterPolicy::default()),
+            lease: Some((
+                EmbeddedPolicyLease {
+                    revision: "d".repeat(64),
+                    expires_at: "2000-01-01T00:00:00Z".into(),
+                },
+                Instant::now(),
+            )),
+        }));
+    status_rx.changed().await.unwrap();
+    assert_eq!(
+        api.embedded.as_ref().unwrap().report().policy_stale,
+        Some(true)
+    );
+
+    // Api::upload maps InvalidData (oversized file) vs NotFound (missing file)
+    let oversized = store.path.join("oversized.json");
+    let file = std::fs::File::create(&oversized).unwrap();
+    file.set_len(otserver_otter::scan_size::LIMITS.scan_file_bytes as u64 + 1)
+        .unwrap();
+    drop(file);
+    let oversized_err = match api.upload("run-1", &oversized, false).await {
+        Ok(_) => panic!("expected upload of oversized file to fail"),
+        Err(err) => err,
+    };
+    let _ = std::fs::remove_file(&oversized);
+    assert!(
+        matches!(oversized_err, Error::Local(msg) if msg.contains("upload limit or is not a regular file"))
+    );
+    let missing_err = match api
+        .upload("run-1", &store.path.join("does-not-exist.json"), false)
+        .await
+    {
+        Ok(_) => panic!("expected upload of missing file to fail"),
+        Err(err) => err,
+    };
+    assert!(matches!(missing_err, Error::Local(msg) if msg.contains("Could not read retained")));
+
+    api.embedded = None;
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn poll_handles_micro_otter_client_cert_requests_and_reports_errors() {
+    let store = PrivateStore::new();
+    let store_handle = store.store.as_ref().unwrap();
+    let mut state = State {
+        server_url: "https://otserver.example".into(),
+        scanner: Some(scanner()),
+        credential_expires_at: (OffsetDateTime::now_utc() + time::Duration::days(60))
+            .format(&Rfc3339)
+            .unwrap(),
+        ..State::default()
+    };
+    let mut passive = PassiveSession::default();
+    let (mut api, _server) = server(vec![
+        (
+            200,
+            json!({
+                "action": "idle",
+                "retryAfterSeconds": 30,
+                "microOtterClientCertRequest": {
+                    "requestId": "req-generate-1",
+                    "action": "generate"
+                }
+            }),
+        ),
+        (
+            200,
+            json!({
+                "action": "idle",
+                "retryAfterSeconds": 30,
+                "microOtterClientCertRequest": {
+                    "requestId": "req-regenerate-2",
+                    "action": "regenerate"
+                }
+            }),
+        ),
+        (
+            200,
+            json!({
+                "action": "idle",
+                "retryAfterSeconds": 30
+            }),
+        ),
+    ])
+    .await;
+
+    // First poll generates client cert and returns 1s retry interval for immediate status report
+    let delay = poll_once(&mut api, store_handle, &mut state, &mut passive, 30, true)
+        .await
+        .unwrap();
+    assert_eq!(delay, Duration::from_secs(1));
+    assert_eq!(
+        state.micro_otter_client_cert_request_id.as_deref(),
+        Some("req-generate-1")
+    );
+    assert!(state.micro_otter_client_cert_error.is_none());
+    assert_eq!(
+        otserver_otter::micro_otter::inspect_managed_client_cert(store_handle.path()).state,
+        "ready"
+    );
+
+    // Block the cert directory with a regular file so regeneration records an error
+    let cert_dir = otserver_otter::micro_otter::client_tls_dir(store_handle.path());
+    std::fs::remove_dir_all(&cert_dir).unwrap();
+    std::fs::write(&cert_dir, b"blocked").unwrap();
+    let delay = poll_once(&mut api, store_handle, &mut state, &mut passive, 30, true)
+        .await
+        .unwrap();
+    assert_eq!(delay, Duration::from_secs(1));
+    assert_eq!(
+        state.micro_otter_client_cert_request_id.as_deref(),
+        Some("req-regenerate-2")
+    );
+    assert!(state.micro_otter_client_cert_error.is_some());
+
+    // Subsequent poll reports the recorded client cert error and returns normal retry interval
+    let delay = poll_once(&mut api, store_handle, &mut state, &mut passive, 30, true)
+        .await
+        .unwrap();
+    assert_eq!(delay, Duration::from_secs(30));
 }

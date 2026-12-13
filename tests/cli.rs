@@ -298,16 +298,21 @@ fn scan_with_self_report_enabled_and_network_probes_disabled_exports_host_observ
     assert_eq!(export["schemaVersion"], 2);
     let devices = export["devices"].as_array().unwrap();
     let unresolved = export["unresolved"].as_array().unwrap();
-    let has_self_report = devices.iter().any(|device| {
-        device["observations"]
-            .as_array()
-            .is_some_and(|obs| obs.iter().any(|item| item["source"] == "self-report"))
-    }) || unresolved
+    let self_report_obs = devices
         .iter()
-        .any(|item| item["source"] == "self-report");
-    assert!(
-        has_self_report,
-        "expected self-report observation in {export}"
+        .filter_map(|device| device["observations"].as_array())
+        .flatten()
+        .chain(unresolved.iter())
+        .find(|item| item["source"] == "self-report")
+        .unwrap_or_else(|| panic!("expected self-report observation in {export}"));
+    assert_eq!(
+        self_report_obs["raw"]["microOtterInventory"]["schema"],
+        "micro-otter.inventory"
     );
+    assert_eq!(
+        self_report_obs["raw"]["microOtterInventory"]["schema_version"],
+        1
+    );
+    assert!(self_report_obs["raw"].get("serialClaim").is_none());
     std::fs::remove_dir_all(directory).unwrap();
 }

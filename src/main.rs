@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -62,7 +61,7 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    Scan(ScanArgs),
+    Scan(Box<ScanArgs>),
     /// Run an outbound-only, centrally managed scanner.
     Controller(controller::ControllerArgs),
     Validate {
@@ -160,6 +159,29 @@ pub struct ScanArgs {
     pub ads_target_netids: Vec<String>,
     #[arg(long = "ads-port", value_name = "AMS_PORT")]
     pub ads_ports: Vec<u16>,
+    /// Query remote Micro-Otter host inventory agents over mandatory PQ-TLS 1.3.
+    #[arg(long)]
+    pub micro_otter: bool,
+    #[arg(long, value_name = "PORT")]
+    pub micro_otter_port: Option<u16>,
+    #[arg(long, value_name = "MODE")]
+    pub micro_otter_auth_mode: Option<String>,
+    #[arg(long = "micro-otter-target", value_name = "TARGET")]
+    pub micro_otter_targets: Vec<String>,
+    #[arg(long, value_name = "SECONDS")]
+    pub micro_otter_timeout: Option<u64>,
+    #[arg(long, value_name = "PATH")]
+    pub micro_otter_ca: Option<PathBuf>,
+    #[arg(long = "micro-otter-pin", value_name = "IP=SHA256|SHA256")]
+    pub micro_otter_pins: Vec<String>,
+    #[arg(long, value_name = "USERNAME")]
+    pub micro_otter_username: Option<String>,
+    #[arg(long, value_name = "PATH")]
+    pub micro_otter_password_file: Option<PathBuf>,
+    #[arg(long, value_name = "PATH")]
+    pub micro_otter_client_cert: Option<PathBuf>,
+    #[arg(long, value_name = "PATH")]
+    pub micro_otter_client_key: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -230,6 +252,8 @@ pub struct ScannerConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub self_report: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_report_config: Option<otserver_otter::internal_micro_otter::SelfReportConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub no_s7: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_enip: Option<bool>,
@@ -277,6 +301,22 @@ pub struct ScannerConfig {
     pub ads_target_net_ids: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ads_ports: Option<Vec<u16>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub micro_otter: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub micro_otter_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub micro_otter_auth_mode: Option<otserver_otter::micro_otter::AuthMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub micro_otter_targets: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub micro_otter_timeout_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub micro_otter_ca_pem: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub micro_otter_pinned_fingerprints: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub micro_otter_credentials: Option<otserver_otter::micro_otter::Credentials>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -376,9 +416,11 @@ pub struct ScanOptions {
     pub protocols: ProtocolOptions,
     pub allow_dcp_source: bool,
     pub self_report: bool,
+    pub self_report_config: otserver_otter::internal_micro_otter::SelfReportConfig,
     pub snmp: Vec<snmp::Settings>,
     pub opcua: otserver_otter::protocols::OpcuaSettings,
     pub ads: otserver_otter::protocols::AdsSettings,
+    pub micro_otter: otserver_otter::micro_otter::ProbeSettings,
     pub upload: Option<UploadOptions>,
 }
 
@@ -557,7 +599,7 @@ async fn run_cli_with_configs(
             let logger = StdoutLogger;
             let cancelled = Arc::new(AtomicBool::new(false));
             let (scans, mut failures) = prepare_scans(
-                args,
+                *args,
                 configs.named_configs(),
                 std::env::var("OTSERVER_API_KEY").ok(),
             )?;
@@ -845,6 +887,7 @@ pub fn resolve_scan(
     environment_api_key: Option<String>,
 ) -> Result<ScanOptions, String> {
     let ads = ads_probe_settings(&args, &config)?;
+    let micro_otter = micro_otter_probe_settings(&args, &config)?;
     let http = HttpOptions {
         ignore_self_signed: args.ignore_self_signed,
         http_proxy: args.http_proxy,
@@ -916,6 +959,12 @@ pub fn resolve_scan(
         }
     };
 
+    let self_report_enabled = args.self_report || config.self_report.unwrap_or(false);
+    let self_report_config = config.self_report_config.clone().unwrap_or_default();
+    if self_report_enabled {
+        self_report_config.to_micro_otter_config()?;
+    }
+
     Ok(ScanOptions {
         targets,
         interface,
@@ -926,7 +975,8 @@ pub fn resolve_scan(
             .unwrap_or_else(|| PathBuf::from("otserver-scan.json")),
         protocols,
         allow_dcp_source: args.allow_dcp_source || config.allow_dcp_source.unwrap_or(false),
-        self_report: args.self_report || config.self_report.unwrap_or(false),
+        self_report: self_report_enabled,
+        self_report_config,
         snmp: config
             .snmp
             .as_ref()
@@ -935,8 +985,139 @@ pub fn resolve_scan(
             .unwrap_or_else(|| vec![snmp::Settings::default()]),
         opcua,
         ads,
+        micro_otter,
         upload,
     })
+}
+
+fn micro_otter_probe_settings(
+    args: &ScanArgs,
+    config: &ScannerConfig,
+) -> Result<otserver_otter::micro_otter::ProbeSettings, String> {
+    use otserver_otter::micro_otter::{
+        AuthMode, Credential, DEFAULT_PORT, DEFAULT_TIMEOUT_SECONDS, ProbeSettings,
+        validate_fingerprint,
+    };
+
+    let enabled = args.micro_otter || config.micro_otter.unwrap_or(false);
+    let port = args
+        .micro_otter_port
+        .or(config.micro_otter_port)
+        .unwrap_or(DEFAULT_PORT);
+    let auth_mode = match args.micro_otter_auth_mode.as_deref() {
+        Some(raw) => Some(raw.parse::<AuthMode>()?),
+        None => config.micro_otter_auth_mode,
+    };
+    let targets = if args.micro_otter_targets.is_empty() {
+        config.micro_otter_targets.clone().unwrap_or_default()
+    } else {
+        args.micro_otter_targets.clone()
+    };
+    let timeout_seconds = args
+        .micro_otter_timeout
+        .or(config.micro_otter_timeout_seconds)
+        .unwrap_or(DEFAULT_TIMEOUT_SECONDS);
+
+    let ca_pem = if let Some(path) = &args.micro_otter_ca {
+        Some(
+            std::fs::read_to_string(path)
+                .map_err(|error| format!("Could not read --micro-otter-ca file: {error}"))?,
+        )
+    } else {
+        config
+            .micro_otter_ca_pem
+            .as_deref()
+            .filter(|pem| !pem.trim().is_empty())
+            .map(str::to_owned)
+    };
+
+    let mut pinned_fingerprints = config
+        .micro_otter_pinned_fingerprints
+        .clone()
+        .unwrap_or_default();
+    for entry in &args.micro_otter_pins {
+        let (target, fp) = match entry.split_once('=') {
+            Some((ip, fp)) => (ip.trim().to_owned(), fp.trim()),
+            None => ("*".to_owned(), entry.trim()),
+        };
+        if target != "*" && target.parse::<Ipv4Addr>().is_err() {
+            return Err(format!(
+                "--micro-otter-pin target {target:?} must be an IPv4 address or \"*\"."
+            ));
+        }
+        let normalized = validate_fingerprint(fp)?;
+        pinned_fingerprints.insert(target, normalized);
+    }
+
+    let mut credentials = config
+        .micro_otter_credentials
+        .as_ref()
+        .map(otserver_otter::micro_otter::Credentials::to_vec)
+        .unwrap_or_default();
+
+    let cli_password = if let Some(path) = &args.micro_otter_password_file {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("Could not read --micro-otter-password-file: {error}"))?;
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return Err("--micro-otter-password-file must not be empty.".into());
+        }
+        Some(trimmed.to_owned())
+    } else {
+        None
+    };
+
+    let cli_cert = if let Some(path) = &args.micro_otter_client_cert {
+        Some(
+            std::fs::read_to_string(path)
+                .map_err(|error| format!("Could not read --micro-otter-client-cert: {error}"))?,
+        )
+    } else {
+        None
+    };
+    let cli_key = if let Some(path) = &args.micro_otter_client_key {
+        Some(
+            std::fs::read_to_string(path)
+                .map_err(|error| format!("Could not read --micro-otter-client-key: {error}"))?,
+        )
+    } else {
+        None
+    };
+
+    if cli_cert.is_some() || cli_key.is_some() {
+        credentials.insert(
+            0,
+            Credential {
+                auth_mode: Some(AuthMode::MtlsPq),
+                client_cert_pem: cli_cert,
+                client_key_pem: cli_key,
+                ..Credential::default()
+            },
+        );
+    } else if args.micro_otter_username.is_some() || cli_password.is_some() {
+        credentials.insert(
+            0,
+            Credential {
+                auth_mode: Some(AuthMode::Password),
+                username: args.micro_otter_username.clone(),
+                password: cli_password,
+                ..Credential::default()
+            },
+        );
+    }
+
+    let settings = ProbeSettings {
+        enabled,
+        port,
+        auth_mode,
+        targets,
+        timeout_seconds,
+        ca_pem,
+        pinned_fingerprints,
+        credentials,
+    };
+    settings.validate()?;
+    Ok(settings)
 }
 
 fn ads_probe_settings(
@@ -1623,6 +1804,28 @@ async fn scan_with_cdp_capture(
         .await;
     }
 
+    let mut inventory_budget = otserver_otter::scan_size::InventoryBudget::default();
+    if options.micro_otter.enabled && !cancelled.load(Ordering::Relaxed) {
+        let micro_targets =
+            otserver_otter::micro_otter::resolve_targets(&options.micro_otter, &probe_targets)?;
+        logger.log(format!(
+            "Querying Micro-Otter agents on TCP {} across {} host(s)...",
+            options.micro_otter.port,
+            micro_targets.len()
+        ));
+        protocol_failed |= probe_micro_otter(
+            micro_targets,
+            &mut devices,
+            &mut unresolved,
+            &mut warnings,
+            &mut inventory_budget,
+            &options.micro_otter,
+            logger,
+            cancelled,
+        )
+        .await;
+    }
+
     if let Some(capture) = lldp_capture {
         match capture.await {
             Ok(Ok(result)) => {
@@ -1719,24 +1922,29 @@ async fn scan_with_cdp_capture(
         let selected = options.interface.clone();
         let mac = source_mac.clone();
         let ifaces = interfaces.as_deref().unwrap_or_default().to_vec();
-        let report = tokio::task::spawn_blocking(move || {
-            otserver_otter::self_report::collect(&selected, &mac, &ifaces)
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-        if let Some(device) = report.device {
-            devices.push(device);
-        }
-        if let Some(observation) = report.unresolved {
-            unresolved.push(observation);
+        let report = otserver_otter::self_report::collect_with_config(
+            &selected,
+            &mac,
+            &ifaces,
+            &options.self_report_config,
+        )
+        .await;
+        if let Err(error) = retain_host_inventory(
+            &mut inventory_budget,
+            report.device,
+            report.unresolved,
+            &mut devices,
+            &mut unresolved,
+        ) {
+            protocol_failed = true;
+            let warning = format!("Self-report omitted: {error}");
+            logger.log(warning.clone());
+            warnings.push(warning);
         }
         warnings.extend(report.warnings);
     }
 
-    let devices = merge_devices(devices);
-    logger.devices(configuration, &devices);
-
-    let scan = ScanExport {
+    let mut scan = ScanExport {
         format: "otserver-scan".into(),
         schema_version: 2,
         scanner: ScannerInfo {
@@ -1758,19 +1966,28 @@ async fn scan_with_cdp_capture(
         warnings,
         errors,
     };
+    if let Some(warning) = otserver_otter::scan_size::merge_and_fit_export(&mut scan)? {
+        logger.diagnostic("micro-otter", "PARTIAL", "inventory-size-limit");
+        logger.log(warning);
+    }
+    logger.devices(configuration, &scan.devices);
+    let partial = scan.scan.partial;
+    let device_count = scan.devices.len();
     validate(&scan)?;
     reject_credential_values(&scan, &credential_values(options))?;
-    write_atomic(
-        &options.output,
-        &serde_json::to_vec_pretty(&scan).map_err(|error| error.to_string())?,
-    )
+    let output = options.output.clone();
+    write_atomic_with(&output, move |file| {
+        let mut writer = std::io::BufWriter::new(file);
+        serde_json::to_writer(&mut writer, &scan).map_err(std::io::Error::other)?;
+        std::io::Write::flush(&mut writer)
+    })
     .await?;
     logger.log(format!(
         "Wrote {} device(s) to {}.",
-        scan.devices.len(),
+        device_count,
         options.output.display()
     ));
-    Ok(scan.scan.partial)
+    Ok(partial)
 }
 
 fn apply_pnio_diagnostics(
@@ -1989,14 +2206,14 @@ pub async fn upload_scan(
         path.display(),
         options.endpoint
     ));
-    let data = tokio::fs::read(path)
+    let file = scan_upload_part(path)
         .await
         .map_err(|error| format!("Could not read {} for upload: {error}", path.display()))?;
     let filename = path
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("otserver-scan.json");
-    let imported = send_import(options, data, filename).await?;
+    let imported = send_import(options, file, filename).await?;
     let id = match &imported.id {
         serde_json::Value::String(value) => value.clone(),
         value => value.to_string(),
@@ -2016,12 +2233,29 @@ const IMPORT_TIMEOUT: Duration = Duration::from_secs(300);
 #[cfg(test)]
 const IMPORT_TIMEOUT: Duration = Duration::from_secs(2);
 
+async fn scan_upload_part(path: &Path) -> std::io::Result<reqwest::multipart::Part> {
+    let file = tokio::fs::File::open(path).await?;
+    let metadata = file.metadata().await?;
+    if !metadata.is_file()
+        || metadata.len() > otserver_otter::scan_size::LIMITS.scan_file_bytes as u64
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Scan upload requires a regular file no larger than 500 MiB.",
+        ));
+    }
+    Ok(reqwest::multipart::Part::stream_with_length(
+        file,
+        metadata.len(),
+    ))
+}
+
 async fn send_import(
     options: &UploadOptions,
-    data: Vec<u8>,
+    file: reqwest::multipart::Part,
     filename: &str,
 ) -> Result<ImportDocument, String> {
-    let file = reqwest::multipart::Part::bytes(data)
+    let file = file
         .file_name(filename.to_owned())
         .mime_str("application/json")
         .map_err(|error| error.to_string())?;
@@ -2472,6 +2706,170 @@ async fn probe_snmp(
     failed
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keeps live device snapshots in the single bounded probe path"
+)]
+async fn probe_micro_otter(
+    targets: BTreeSet<Ipv4Addr>,
+    devices: &mut Vec<Device>,
+    unresolved: &mut Vec<otserver_otter::contract::Observation>,
+    warnings: &mut Vec<String>,
+    inventory_budget: &mut otserver_otter::scan_size::InventoryBudget,
+    settings: &otserver_otter::micro_otter::ProbeSettings,
+    logger: &dyn LogOutput,
+    cancelled: &AtomicBool,
+) -> bool {
+    let identities = unique_ip_identities(devices);
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut failed = false;
+    for ip in targets {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        if tasks.len() == 8 {
+            let result = tokio::select! {
+                () = wait_for_cancellation(cancelled) => break,
+                result = tasks.join_next() => result,
+            };
+            failed |= apply_micro_otter_probe(
+                devices,
+                unresolved,
+                warnings,
+                inventory_budget,
+                logger,
+                result,
+            );
+        }
+        let settings = settings.clone();
+        let known_mac = identities.get(&ip.to_string()).cloned();
+        tasks.spawn(async move {
+            let outcome =
+                otserver_otter::micro_otter::query_target(ip, known_mac.as_deref(), &settings)
+                    .await;
+            (ip, outcome)
+        });
+    }
+    drain_tasks(&mut tasks, cancelled, |result| {
+        failed |= apply_micro_otter_probe(
+            devices,
+            unresolved,
+            warnings,
+            inventory_budget,
+            logger,
+            result,
+        );
+    })
+    .await;
+    failed
+}
+
+fn apply_micro_otter_probe(
+    devices: &mut Vec<Device>,
+    unresolved: &mut Vec<otserver_otter::contract::Observation>,
+    warnings: &mut Vec<String>,
+    inventory_budget: &mut otserver_otter::scan_size::InventoryBudget,
+    logger: &dyn LogOutput,
+    result: Option<
+        Result<(Ipv4Addr, otserver_otter::micro_otter::QueryOutcome), tokio::task::JoinError>,
+    >,
+) -> bool {
+    let Some(result) = result else { return false };
+    let Ok((ip, outcome)) = result else {
+        logger.diagnostic("micro-otter", "FAIL", "probe-task-failed");
+        warnings.push("A Micro-Otter probe task failed.".into());
+        return true;
+    };
+    let endpoint = format!("{}; timeout {}", outcome.endpoint, outcome.timeout);
+    let code = diagnostic_code(&outcome.detail, outcome.status);
+    let diagnostic = format_diagnostic(
+        &ip.to_string(),
+        outcome.primary_mac.as_deref(),
+        "micro-otter",
+        outcome.status.label(),
+        code,
+        &endpoint,
+        outcome.stage,
+        &outcome.detail,
+    );
+    logger.diagnostic("micro-otter", outcome.status.label(), code);
+    logger.log(diagnostic.clone());
+
+    let failed = matches!(
+        outcome.status,
+        protocols::ProbeStatus::Failure | protocols::ProbeStatus::Partial
+    );
+    if failed {
+        warnings.push(diagnostic);
+    }
+    for warning in outcome.warnings {
+        let warn_code = diagnostic_code(&warning, protocols::ProbeStatus::Partial);
+        let warn_line = format_diagnostic(
+            &ip.to_string(),
+            outcome.primary_mac.as_deref(),
+            "micro-otter",
+            "INFO",
+            warn_code,
+            &endpoint,
+            "inventory",
+            &warning,
+        );
+        logger.diagnostic("micro-otter", "INFO", warn_code);
+        logger.log(warn_line.clone());
+        warnings.push(warn_line);
+    }
+    if let Err(error) = retain_host_inventory(
+        inventory_budget,
+        outcome.device,
+        outcome.unresolved,
+        devices,
+        unresolved,
+    ) {
+        let warning = format_diagnostic(
+            &ip.to_string(),
+            outcome.primary_mac.as_deref(),
+            "micro-otter",
+            "PARTIAL",
+            "inventory-size-limit",
+            &endpoint,
+            "inventory",
+            &format!("Inventory omitted: {error}"),
+        );
+        logger.diagnostic("micro-otter", "PARTIAL", "inventory-size-limit");
+        logger.log(warning.clone());
+        warnings.push(warning);
+        return true;
+    }
+    failed
+}
+
+fn retain_host_inventory(
+    budget: &mut otserver_otter::scan_size::InventoryBudget,
+    device: Option<Device>,
+    observation: Option<otserver_otter::contract::Observation>,
+    devices: &mut Vec<Device>,
+    unresolved: &mut Vec<otserver_otter::contract::Observation>,
+) -> Result<(), String> {
+    if let Some(device) = &device {
+        otserver_otter::scan_size::assert_storage_size(device)?;
+    }
+    if let Some(observation) = &observation {
+        otserver_otter::scan_size::assert_storage_size(observation)?;
+    }
+    for evidence in device
+        .iter()
+        .flat_map(|device| &device.observations)
+        .chain(observation.iter())
+    {
+        if let Some(inventory) = evidence.raw.get("microOtterInventory") {
+            budget.retain(inventory)?;
+        }
+    }
+    devices.extend(device);
+    unresolved.extend(observation);
+    Ok(())
+}
+
 async fn wait_for_cancellation(cancelled: &AtomicBool) {
     while !cancelled.load(Ordering::Relaxed) {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2845,6 +3243,7 @@ fn credential_values(options: &ScanOptions) -> Vec<String> {
             secrets.push(password.to_owned());
         }
     }
+    secrets.extend(options.micro_otter.secret_values());
     if let Some(upload) = &options.upload
         && !upload.api_key.is_empty()
     {
@@ -2853,7 +3252,19 @@ fn credential_values(options: &ScanOptions) -> Vec<String> {
     secrets
 }
 
+#[cfg(test)]
 async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let bytes = bytes.to_vec();
+    write_atomic_with(path, move |mut file| {
+        std::io::Write::write_all(&mut file, &bytes)
+    })
+    .await
+}
+
+async fn write_atomic_with(
+    path: &Path,
+    write: impl FnOnce(&std::fs::File) -> std::io::Result<()> + Send + 'static,
+) -> Result<(), String> {
     let filename = path
         .file_name()
         .ok_or_else(|| "Could not write export: invalid output path.".to_owned())?;
@@ -2862,28 +3273,28 @@ async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         filename.to_string_lossy(),
         Uuid::new_v4()
     ));
-    let result = async {
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .await
-            .map_err(|error| format!("Could not write export: {error}"))?;
-        file.write_all(bytes)
-            .await
-            .map_err(|error| format!("Could not write export: {error}"))?;
-        file.sync_all()
-            .await
-            .map_err(|error| format!("Could not write export: {error}"))?;
-        drop(file);
-        replace_file(&temporary, path)
-            .map_err(|error| format!("Could not finalize export: {error}"))
-    }
-    .await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(temporary).await;
-    }
-    result
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let result = (|| {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .map_err(|error| format!("Could not write export: {error}"))?;
+            write(&file).map_err(|error| format!("Could not write export: {error}"))?;
+            file.sync_all()
+                .map_err(|error| format!("Could not write export: {error}"))?;
+            drop(file);
+            replace_file(&temporary, &path)
+                .map_err(|error| format!("Could not finalize export: {error}"))
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(temporary);
+        }
+        result
+    })
+    .await
+    .map_err(|error| format!("Could not write export: {error}"))?
 }
 
 #[cfg(test)]
@@ -3121,6 +3532,9 @@ mod tests {
             no_io_link: Some(false),
             allow_dcp_source: Some(false),
             self_report: Some(true),
+            self_report_config: Some(
+                otserver_otter::internal_micro_otter::SelfReportConfig::default(),
+            ),
             no_s7: Some(true),
             no_enip: Some(false),
             no_bacnet: Some(true),
@@ -3148,6 +3562,21 @@ mod tests {
                 "10.0.0.10.1.1".into(),
             )])),
             ads_ports: Some(vec![851, 801]),
+            micro_otter: Some(true),
+            micro_otter_port: Some(7984),
+            micro_otter_auth_mode: Some(otserver_otter::micro_otter::AuthMode::Password),
+            micro_otter_targets: Some(vec!["192.168.1.10".into()]),
+            micro_otter_timeout_seconds: Some(15),
+            micro_otter_ca_pem: Some(
+                "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----".into(),
+            ),
+            micro_otter_pinned_fingerprints: Some(BTreeMap::from([(
+                "192.168.1.10".into(),
+                "aa".repeat(32),
+            )])),
+            micro_otter_credentials: Some(otserver_otter::micro_otter::Credentials::Single(
+                otserver_otter::micro_otter::Credential::default(),
+            )),
             server_url: Some("https://otserver.example".into()),
             site: Some("site-1".into()),
             api_key: Some("key-123".into()),
@@ -4357,9 +4786,11 @@ mod tests {
             protocols: ProtocolOptions::default(),
             allow_dcp_source: false,
             self_report: false,
+            self_report_config: Default::default(),
             snmp: vec![snmp::Settings::default()],
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
+            micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
             upload: None,
         };
         let cancelled = Arc::new(AtomicBool::new(true));
@@ -4415,9 +4846,11 @@ mod tests {
             protocols,
             allow_dcp_source: false,
             self_report: false,
+            self_report_config: Default::default(),
             snmp: Vec::new(),
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
+            micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
             upload: None,
         };
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -4615,9 +5048,11 @@ mod tests {
             protocols: no_protocols(),
             allow_dcp_source: false,
             self_report: false,
+            self_report_config: Default::default(),
             snmp: Vec::new(),
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
+            micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
             upload: None,
         }
     }
@@ -4766,12 +5201,14 @@ mod tests {
             protocols,
             allow_dcp_source: false,
             self_report: false,
+            self_report_config: Default::default(),
             snmp: Vec::new(),
             opcua: protocols::OpcuaSettings {
                 ports: vec![port],
                 credentials: Vec::new(),
             },
             ads: protocols::AdsSettings::default(),
+            micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
             upload: None,
         };
 
@@ -4843,9 +5280,11 @@ mod tests {
             protocols,
             allow_dcp_source: false,
             self_report: false,
+            self_report_config: Default::default(),
             snmp: Vec::new(),
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
+            micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
             upload: None,
         };
 
@@ -4894,12 +5333,14 @@ mod tests {
             protocols,
             allow_dcp_source: false,
             self_report: false,
+            self_report_config: Default::default(),
             snmp: vec![snmp::Settings {
                 version: Some("unsupported".into()),
                 ..snmp::Settings::default()
             }],
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
+            micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
             upload: None,
         };
 
@@ -4973,9 +5414,11 @@ mod tests {
             protocols: ProtocolOptions::default(),
             allow_dcp_source: false,
             self_report: false,
+            self_report_config: Default::default(),
             snmp: vec![snmp::Settings::default()],
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
+            micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
             upload: None,
         };
         let cancelled = Arc::new(AtomicBool::new(true));
@@ -5006,9 +5449,11 @@ mod tests {
                 protocols: no_protocols(),
                 allow_dcp_source: false,
                 self_report: false,
+                self_report_config: Default::default(),
                 snmp: Vec::new(),
                 opcua: protocols::OpcuaSettings::default(),
                 ads: protocols::AdsSettings::default(),
+                micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
                 upload: None,
             },
         };
@@ -5056,17 +5501,163 @@ mod tests {
         let export: ScanExport =
             serde_json::from_slice(&tokio::fs::read(&output).await.unwrap()).unwrap();
         assert!(!export.scan.partial);
-        let has_self_report = export.devices.iter().any(|device| {
-            device
-                .observations
-                .iter()
-                .any(|obs| obs.source == Source::SelfReport)
-        }) || export
-            .unresolved
+        let self_report_obs = export
+            .devices
             .iter()
-            .any(|obs| obs.source == Source::SelfReport);
-        assert!(has_self_report);
+            .flat_map(|device| device.observations.iter())
+            .chain(export.unresolved.iter())
+            .find(|obs| obs.source == Source::SelfReport)
+            .expect("self-report observation");
+        assert_eq!(
+            self_report_obs.raw["microOtterInventory"]["schema"],
+            serde_json::json!("micro-otter.inventory")
+        );
+        assert_eq!(
+            self_report_obs.raw["microOtterInventory"]["schema_version"],
+            serde_json::json!(1)
+        );
+        assert!(self_report_obs.raw.get("serialClaim").is_none());
         tokio::fs::remove_file(output).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn micro_otter_scan_retains_live_inventory_with_unmatched_target_as_unresolved() {
+        use chrono::Utc;
+        use micro_otter::cache::InventoryCache;
+        use micro_otter::collectors::{CollectorOutput, CollectorPayload};
+        use micro_otter::config::{AuthMode as AgentAuthMode, Config as AgentConfig};
+        use micro_otter::inventory::{
+            AgentInfo, IdentityInfo, InventorySection, IpAddress, NetworkInfo,
+            NetworkInterface as MicroNetworkInterface,
+        };
+        use micro_otter::overrides::OverrideEngine;
+        use micro_otter::server::HttpsServer;
+        use micro_otter::sources::SourceEvaluator;
+
+        let dir = std::env::temp_dir().join(format!("otter-scan-micro-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let password_file = dir.join("agent.password");
+        let secret_pw = "scan-live-secret-password-9876";
+        std::fs::write(&password_file, format!("{secret_pw}\n")).unwrap();
+
+        let mut cfg = AgentConfig::default();
+        cfg.server.listen_addresses = vec!["127.0.0.1".into()];
+        cfg.server.allowed_networks = vec!["127.0.0.0/8".into()];
+        cfg.authentication.mode = AgentAuthMode::Password;
+        cfg.authentication.username = "otter".into();
+        cfg.authentication.password_file = Some(password_file.clone());
+        let cfg = Arc::new(cfg);
+
+        let evaluator = SourceEvaluator::new(cfg.commands.clone());
+        let overrides = Arc::new(OverrideEngine::new(evaluator).unwrap());
+        let cache = Arc::new(InventoryCache::new(
+            AgentInfo {
+                version: "0.1.0".into(),
+                id: Uuid::new_v4(),
+            },
+            Arc::clone(&cfg),
+            overrides,
+        ));
+        let now = Utc::now();
+        cache
+            .record_collector_success(
+                InventorySection::Identity,
+                CollectorOutput::ok(CollectorPayload::Identity(IdentityInfo {
+                    hostname: Some("scada-host-01".into()),
+                    manufacturer: Some("Siemens AG".into()),
+                    model: Some("IPC427E".into()),
+                    ..IdentityInfo::default()
+                })),
+                now,
+                1,
+            )
+            .await;
+        cache
+            .record_collector_success(
+                InventorySection::Network,
+                CollectorOutput::ok(CollectorPayload::Network(NetworkInfo {
+                    interfaces: vec![MicroNetworkInterface {
+                        name: "eth0".into(),
+                        interface_type: Some("ethernet".into()),
+                        mac: Some("00:1b:1b:22:33:44".into()),
+                        addresses: vec![IpAddress {
+                            ip: "192.168.10.25".into(),
+                            prefix: 24,
+                        }],
+                        status: Some("up".into()),
+                        ..MicroNetworkInterface::default()
+                    }],
+                    default_gateways: None,
+                    dns_servers: None,
+                })),
+                now,
+                1,
+            )
+            .await;
+        cache.refresh_overrides().await;
+
+        let server = HttpsServer::bind_with_port_override(cfg, cache, &dir, Some(0))
+            .await
+            .unwrap();
+        let port = server.local_addrs()[0].port();
+        let fingerprint = server.cert_info().sha256_fingerprint.clone();
+        let handle = server.start();
+
+        let output = dir.join("micro-otter-scan.json");
+        let mut scan_config = empty_batch_scan("Micro-Otter", output.clone());
+        scan_config.options.micro_otter = otserver_otter::micro_otter::ProbeSettings {
+            enabled: true,
+            port,
+            auth_mode: Some(otserver_otter::micro_otter::AuthMode::Password),
+            targets: vec!["127.0.0.1".into()],
+            timeout_seconds: 5,
+            ca_pem: None,
+            pinned_fingerprints: BTreeMap::from([("127.0.0.1".into(), fingerprint)]),
+            credentials: vec![otserver_otter::micro_otter::Credential {
+                auth_mode: Some(otserver_otter::micro_otter::AuthMode::Password),
+                username: Some("otter".into()),
+                password: Some(secret_pw.into()),
+                ..otserver_otter::micro_otter::Credential::default()
+            }],
+        };
+
+        // Ensure configured Micro-Otter secrets are tracked for export leak checks.
+        assert!(credential_values(&scan_config.options).contains(&secret_pw.to_owned()));
+
+        let result = run_scan_batch(
+            &[scan_config],
+            &DeviceLogger::default(),
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        handle.shutdown().await;
+
+        assert_eq!(
+            result,
+            BatchResult {
+                completed: 1,
+                ..BatchResult::default()
+            }
+        );
+        let raw_bytes = tokio::fs::read(&output).await.unwrap();
+        let raw_text = String::from_utf8(raw_bytes.clone()).unwrap();
+        assert!(!raw_text.contains(secret_pw));
+        let export: ScanExport = serde_json::from_slice(&raw_bytes).unwrap();
+        assert!(!export.scan.partial);
+        assert!(export.devices.is_empty());
+        assert_eq!(export.unresolved.len(), 1);
+        let obs = &export.unresolved[0];
+        assert_eq!(obs.source, Source::MicroOtter);
+        assert!(obs.mac_address.is_none());
+        assert_eq!(obs.raw["acquisition"]["transportPeer"], "127.0.0.1");
+        assert_eq!(obs.fields["hostname"], serde_json::json!("scada-host-01"));
+        let inventory = &obs.raw["microOtterInventory"];
+        assert_eq!(inventory["schema"], "micro-otter.inventory");
+        assert_eq!(
+            inventory["network"]["interfaces"][0]["addresses"][0]["ip"],
+            "192.168.10.25"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn empty_batch_scan(name: &str, output: PathBuf) -> ConfiguredScan {
@@ -5080,9 +5671,11 @@ mod tests {
                 protocols: no_protocols(),
                 allow_dcp_source: false,
                 self_report: false,
+                self_report_config: Default::default(),
                 snmp: Vec::new(),
                 opcua: protocols::OpcuaSettings::default(),
                 ads: protocols::AdsSettings::default(),
+                micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
                 upload: None,
             },
         }
@@ -5225,7 +5818,7 @@ mod tests {
 
         let imported = send_import(
             &upload,
-            br#"{"format":"otserver-scan"}"#.to_vec(),
+            reqwest::multipart::Part::bytes(br#"{"format":"otserver-scan"}"#.as_slice()),
             "scan.json",
         )
         .await
@@ -5254,7 +5847,7 @@ mod tests {
                 api_key: "test-key".into(),
                 http: HttpOptions::default(),
             },
-            b"{}".to_vec(),
+            reqwest::multipart::Part::bytes(b"{}".as_slice()),
             "scan.json",
         )
         .await;
@@ -6000,9 +6593,11 @@ mod tests {
                     },
                     allow_dcp_source: false,
                     self_report: false,
+                    self_report_config: Default::default(),
                     snmp: Vec::new(),
                     opcua: protocols::OpcuaSettings::default(),
                     ads: protocols::AdsSettings::default(),
+                    micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
                     upload: None,
                 },
             }],
@@ -6038,7 +6633,7 @@ mod tests {
 
         let result = run_cli_with_configs(
             Cli {
-                command: Some(Commands::Scan(scan)),
+                command: Some(Commands::Scan(Box::new(scan))),
             },
             Some(ScannerConfigs::default()),
         )
@@ -6082,7 +6677,7 @@ mod tests {
 
         let error = run_cli_with_configs(
             Cli {
-                command: Some(Commands::Scan(scan)),
+                command: Some(Commands::Scan(Box::new(scan))),
             },
             Some(configs),
         )
@@ -6123,5 +6718,283 @@ mod tests {
 
         assert_eq!(load_config().unwrap(), ScannerConfigs::default());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn micro_otter_probe_settings_resolves_cli_flags_files_pins_and_validation_errors() {
+        let dir = std::env::temp_dir().join(format!("otter-mo-settings-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let managed =
+            otserver_otter::micro_otter::ensure_managed_client_cert(&dir, "cli-test", false)
+                .unwrap();
+        let ca_path = dir.join("ca.pem");
+        std::fs::write(&ca_path, managed.ca_cert_pem.as_deref().unwrap()).unwrap();
+        let managed_cred =
+            otserver_otter::micro_otter::load_managed_client_credential(&dir).unwrap();
+        let cert_path = dir.join("client.pem");
+        let key_path = dir.join("client.key");
+        std::fs::write(&cert_path, managed_cred.client_cert_pem.as_deref().unwrap()).unwrap();
+        std::fs::write(&key_path, managed_cred.client_key_pem.as_deref().unwrap()).unwrap();
+        let pw_path = dir.join("pw.txt");
+        std::fs::write(&pw_path, "secret-pass\r\n").unwrap();
+        let empty_pw_path = dir.join("empty-pw.txt");
+        std::fs::write(&empty_pw_path, "\r\n").unwrap();
+
+        let fp = "ab".repeat(32);
+
+        // Password mode via CLI flags + pin + CA + target override
+        let mut scan_args = args();
+        scan_args.micro_otter = true;
+        scan_args.micro_otter_auth_mode = Some("password".into());
+        scan_args.micro_otter_targets = vec!["192.0.2.10".into()];
+        scan_args.micro_otter_ca = Some(ca_path.clone());
+        scan_args.micro_otter_pins = vec![format!("192.0.2.10={fp}"), fp.clone()];
+        scan_args.micro_otter_username = Some("reader".into());
+        scan_args.micro_otter_password_file = Some(pw_path.clone());
+
+        let settings = micro_otter_probe_settings(&scan_args, &ScannerConfig::default()).unwrap();
+        assert!(settings.enabled);
+        assert_eq!(settings.targets, vec!["192.0.2.10"]);
+        assert_eq!(
+            settings.auth_mode,
+            Some(otserver_otter::micro_otter::AuthMode::Password)
+        );
+        assert!(settings.ca_pem.is_some());
+        assert_eq!(settings.pinned_fingerprints.len(), 2);
+        assert_eq!(settings.credentials.len(), 1);
+        assert_eq!(settings.credentials[0].username.as_deref(), Some("reader"));
+        assert_eq!(
+            settings.credentials[0].password.as_deref(),
+            Some("secret-pass")
+        );
+
+        // mTLS mode via CLI client cert + key
+        let mut mtls_args = args();
+        mtls_args.micro_otter = true;
+        mtls_args.micro_otter_auth_mode = Some("mtls_pq".into());
+        mtls_args.micro_otter_client_cert = Some(cert_path.clone());
+        mtls_args.micro_otter_client_key = Some(key_path.clone());
+        let config_with_ca = ScannerConfig {
+            micro_otter_ca_pem: Some("   ".into()),
+            ..ScannerConfig::default()
+        };
+        let mtls_settings = micro_otter_probe_settings(&mtls_args, &config_with_ca).unwrap();
+        assert!(mtls_settings.ca_pem.is_none());
+        assert_eq!(
+            mtls_settings.credentials[0].auth_mode,
+            Some(otserver_otter::micro_otter::AuthMode::MtlsPq)
+        );
+
+        // Error branches: invalid auth mode, missing CA, invalid pin target, empty password file,
+        // missing password/cert/key files
+        let mut bad = args();
+        bad.micro_otter_auth_mode = Some("bogus".into());
+        assert!(micro_otter_probe_settings(&bad, &ScannerConfig::default()).is_err());
+
+        let mut bad = args();
+        bad.micro_otter_ca = Some(dir.join("missing.pem"));
+        assert!(
+            micro_otter_probe_settings(&bad, &ScannerConfig::default())
+                .unwrap_err()
+                .contains("--micro-otter-ca")
+        );
+
+        let mut bad = args();
+        bad.micro_otter_pins = vec![format!("not-an-ip={fp}")];
+        assert!(
+            micro_otter_probe_settings(&bad, &ScannerConfig::default())
+                .unwrap_err()
+                .contains("--micro-otter-pin")
+        );
+
+        let mut bad = args();
+        bad.micro_otter_password_file = Some(empty_pw_path);
+        assert!(
+            micro_otter_probe_settings(&bad, &ScannerConfig::default())
+                .unwrap_err()
+                .contains("must not be empty")
+        );
+
+        let mut bad = args();
+        bad.micro_otter_password_file = Some(dir.join("missing-pw.txt"));
+        assert!(
+            micro_otter_probe_settings(&bad, &ScannerConfig::default())
+                .unwrap_err()
+                .contains("--micro-otter-password-file")
+        );
+
+        let mut bad = args();
+        bad.micro_otter_client_cert = Some(dir.join("missing-cert.pem"));
+        assert!(
+            micro_otter_probe_settings(&bad, &ScannerConfig::default())
+                .unwrap_err()
+                .contains("--micro-otter-client-cert")
+        );
+
+        let mut bad = args();
+        bad.micro_otter_client_key = Some(dir.join("missing-key.pem"));
+        assert!(
+            micro_otter_probe_settings(&bad, &ScannerConfig::default())
+                .unwrap_err()
+                .contains("--micro-otter-client-key")
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn apply_and_run_micro_otter_probes_handle_failures_budget_limits_and_concurrency() {
+        let mut devices = Vec::new();
+        let mut unresolved = Vec::new();
+        let mut warnings = Vec::new();
+        let mut budget = otserver_otter::scan_size::InventoryBudget::default();
+        let logger = StdoutLogger;
+
+        // None result
+        assert!(!apply_micro_otter_probe(
+            &mut devices,
+            &mut unresolved,
+            &mut warnings,
+            &mut budget,
+            &logger,
+            None,
+        ));
+
+        // JoinError (panicked probe task)
+        let handle: tokio::task::JoinHandle<(Ipv4Addr, otserver_otter::micro_otter::QueryOutcome)> =
+            tokio::spawn(async move {
+                panic!("simulated probe panic");
+            });
+        let join_err = handle.await.unwrap_err();
+        assert!(apply_micro_otter_probe(
+            &mut devices,
+            &mut unresolved,
+            &mut warnings,
+            &mut budget,
+            &logger,
+            Some(Err(join_err)),
+        ));
+        assert!(warnings.iter().any(|w| w.contains("probe task failed")));
+
+        // Failure outcome with warning + oversized inventory exceeding per-host limit
+        let huge_payload = "x".repeat(otserver_otter::scan_size::LIMITS.host_inventory_bytes + 64);
+        let outcome = otserver_otter::micro_otter::QueryOutcome {
+            status: protocols::ProbeStatus::Failure,
+            stage: "inventory",
+            endpoint: "https://192.0.2.5:7984".into(),
+            timeout: "2s".into(),
+            detail: "auth failed".into(),
+            primary_mac: Some("00:11:22:33:44:55".into()),
+            device: None,
+            unresolved: Some(otserver_otter::contract::Observation {
+                source: otserver_otter::contract::Source::MicroOtter,
+                observed_at: "2026-12-12T00:00:00Z".into(),
+                ip_address: Some("192.0.2.5".into()),
+                mac_address: None,
+                fields: std::collections::BTreeMap::new(),
+                raw: serde_json::json!({"microOtterInventory": {"blob": huge_payload}}),
+                warnings: Vec::new(),
+            }),
+            warnings: vec!["partial section".into()],
+        };
+        assert!(apply_micro_otter_probe(
+            &mut devices,
+            &mut unresolved,
+            &mut warnings,
+            &mut budget,
+            &logger,
+            Some(Ok((Ipv4Addr::new(192, 0, 2, 5), outcome))),
+        ));
+        assert!(warnings.iter().any(|w| w.contains("Inventory omitted")));
+
+        // Pre-cancelled run_micro_otter_probes exits immediately
+        let settings = otserver_otter::micro_otter::ProbeSettings {
+            enabled: true,
+            port: 1,
+            timeout_seconds: 1,
+            ..otserver_otter::micro_otter::ProbeSettings::default()
+        };
+        let cancelled = AtomicBool::new(true);
+        assert!(
+            !probe_micro_otter(
+                BTreeSet::from([Ipv4Addr::LOCALHOST]),
+                &mut devices,
+                &mut unresolved,
+                &mut warnings,
+                &mut budget,
+                &settings,
+                &logger,
+                &cancelled,
+            )
+            .await
+        );
+
+        // > 8 targets exercises the concurrency cap (tasks.len() == 8) against closed loopback port
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let fast_settings = otserver_otter::micro_otter::ProbeSettings {
+            enabled: true,
+            port: closed_port,
+            timeout_seconds: 1,
+            ..otserver_otter::micro_otter::ProbeSettings::default()
+        };
+        let targets: BTreeSet<Ipv4Addr> = (1..=9)
+            .map(|octet| Ipv4Addr::new(127, 0, 0, octet))
+            .collect();
+        let not_cancelled = AtomicBool::new(false);
+        let _ = probe_micro_otter(
+            targets,
+            &mut devices,
+            &mut unresolved,
+            &mut warnings,
+            &mut budget,
+            &fast_settings,
+            &logger,
+            &not_cancelled,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn scan_upload_part_rejects_oversized_files_and_write_atomic_cleans_up_on_error() {
+        let dir = std::env::temp_dir().join(format!("otter-upload-part-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let oversized = dir.join("oversized.json");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(otserver_otter::scan_size::LIMITS.scan_file_bytes as u64 + 1)
+            .unwrap();
+        drop(file);
+        let err = scan_upload_part(&oversized).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_file(&oversized);
+
+        // Directories are also rejected (InvalidData on Unix, PermissionDenied on Windows)
+        let dir_err = scan_upload_part(&dir).await.unwrap_err();
+        assert!(matches!(
+            dir_err.kind(),
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::PermissionDenied
+        ));
+
+        let write_err = write_atomic_with(&dir.join("out.json"), |_file| {
+            Err(std::io::Error::other("simulated write failure"))
+        })
+        .await
+        .unwrap_err();
+        assert!(write_err.contains("Could not write export"));
+
+        // Replacing a directory path fails finalize and removes temp file
+        let target_dir = dir.join("existing-dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let finalize_err = write_atomic_with(&target_dir, |mut file| {
+            std::io::Write::write_all(&mut file, b"{}")
+        })
+        .await
+        .unwrap_err();
+        assert!(finalize_err.contains("Could not finalize export"));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

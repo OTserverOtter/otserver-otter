@@ -3,14 +3,27 @@ set -euo pipefail
 
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 MANAGEMENT=$(CDPATH='' cd -- "${1:-$ROOT/..}" && pwd -P)
+MANAGEMENT_COMMIT=$(git -C "$MANAGEMENT" rev-parse HEAD)
+LEGACY_BASELINE=0
 REQUIRED_SUITES=(
   tests/int/{otter-client,otter-management,otter-security}.int.spec.ts
   tests/int/{otserver-otter,import-site-policy,otter-deletion,otter-releases}.int.spec.ts
 )
+if [[ ${OTTER_MANAGEMENT_LEGACY_BASELINE:-0} == 1 &&
+      "$MANAGEMENT_COMMIT" == c2f96eeb456761d958446ef537e957f0426f4269 ]]; then
+  LEGACY_BASELINE=1
+  printf 'Checking legacy controller compatibility with management %s (before Micro-Otter suites).\n' "$MANAGEMENT_COMMIT"
+else
+  REQUIRED_SUITES+=(
+    tests/int/{micro-otter,micro-otter-freshness,micro-otter-validation}.int.spec.ts
+    tests/int/{otter-embedded-policy,otter-inventory-size}.int.spec.ts
+    tests/int/micro-otter-branch-coverage.int.spec.tsx
+  )
+fi
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
-for tool in cargo cut git openssl node pnpm python3 sha256sum; do
+for tool in cargo cp cut git openssl node pnpm python3 sha256sum; do
   command -v "$tool" >/dev/null || fail "Required command not found: $tool"
 done
 [[ $(node -p 'process.versions.node.split(".")[0]') == 22 ]] || fail 'Node.js 22 is required.'
@@ -19,8 +32,14 @@ for file in package.json pnpm-lock.yaml vitest.config.mts "${REQUIRED_SUITES[@]}
   [[ -f "$MANAGEMENT/$file" ]] || fail "Missing $file in $MANAGEMENT; select an OTserver checkout with controller-v1 tests."
 done
 [[ -d "$MANAGEMENT/node_modules" ]] || fail "Install management dependencies first: pnpm --dir \"$MANAGEMENT\" install --frozen-lockfile"
-[[ $(CDPATH='' cd -- "$MANAGEMENT/otserver-otter" && pwd -P) == "$ROOT" ]] || \
-  fail 'Run the client checkout at MANAGEMENT/otserver-otter so contract tests use the same source as the binary.'
+if [[ "$LEGACY_BASELINE" == 1 ]]; then
+  fixture_commit=$(git -C "$MANAGEMENT" rev-parse "$MANAGEMENT_COMMIT:otserver-otter")
+  [[ $(git -C "$MANAGEMENT/otserver-otter" rev-parse HEAD) == "$fixture_commit" ]] || \
+    fail 'Initialize the pinned Otter submodule in the legacy management checkout for its contract tests.'
+else
+  [[ $(CDPATH='' cd -- "$MANAGEMENT/otserver-otter" && pwd -P) == "$ROOT" ]] || \
+    fail 'Run the client checkout at MANAGEMENT/otserver-otter so contract tests use the same source as the binary.'
+fi
 
 RUNTIME=${CONTAINER_RUNTIME:-}
 if [[ -z "$RUNTIME" ]]; then
@@ -46,6 +65,7 @@ cleanup() {
     "$RUNTIME" logs "$CONTAINER" >"$ARTIFACTS/mongo.log" 2>&1 || true
     "$RUNTIME" rm --force --volumes "$CONTAINER" >/dev/null || status=1
   fi
+  rm -f -- "$ARTIFACTS/otserver-otter" "$ARTIFACTS/micro-otter"
   rm -rf -- "$UPLOADS"
   printf 'Exit status: %s\nReports: %s\n' "$status" "$ARTIFACTS"
   exit "$status"
@@ -61,14 +81,23 @@ step() {
   "$@" 2>&1 | tee "$ARTIFACTS/$name.log"
 }
 
-# Pin both build and runtime paths even when a caller has CARGO_TARGET_DIR configured.
+# Keep using the checkout's build cache, but run private copies so another build cannot
+# replace the executable while the controller is reporting its digest or resuming an upload.
 export CARGO_TARGET_DIR="$ROOT/target"
-export OTTER_CLIENT_BIN="$CARGO_TARGET_DIR/debug/otserver-otter"
+export OTTER_CLIENT_BIN="$ARTIFACTS/otserver-otter"
+export MICRO_OTTER_BIN="$ARTIFACTS/micro-otter"
 step build cargo build --locked --no-default-features --manifest-path "$ROOT/Cargo.toml"
+cp -- "$CARGO_TARGET_DIR/debug/otserver-otter" "$OTTER_CLIENT_BIN"
+step build-micro-otter cargo build --locked --manifest-path "$ROOT/micro-otter/Cargo.toml" --bin micro-otter
+cp -- "$CARGO_TARGET_DIR/debug/micro-otter" "$MICRO_OTTER_BIN"
+step inventory-conformance cargo test --locked --no-default-features --features schema \
+  --manifest-path "$ROOT/micro-otter/Cargo.toml" --test library_api shared_inventory_conformance_cases
 {
-  printf 'management_commit=%s\n' "$(git -C "$MANAGEMENT" rev-parse HEAD)"
+  printf 'management_commit=%s\n' "$MANAGEMENT_COMMIT"
   printf 'otter_commit=%s\n' "$(git -C "$ROOT" rev-parse HEAD)"
   printf 'otter_client_sha256=%s\n' "$(sha256sum "$OTTER_CLIENT_BIN" | cut -d' ' -f1)"
+  printf 'micro_otter_commit=%s\n' "$(git -C "$ROOT/micro-otter" rev-parse HEAD)"
+  printf 'micro_otter_sha256=%s\n' "$(sha256sum "$MICRO_OTTER_BIN" | cut -d' ' -f1)"
 } | tee "$ARTIFACTS/revisions.txt"
 step controller-unit cargo test --locked --no-default-features --manifest-path "$ROOT/Cargo.toml" \
   --bin otserver-otter controller:: -- --test-threads=1
@@ -118,7 +147,12 @@ if [[ ${OTTER_MANAGEMENT_SKIP_UI:-0} == 1 ]]; then
     test_args+=(--exclude "$suite")
   done
 fi
-if [[ ${OTTER_MANAGEMENT_COVERAGE:-0} == 1 ]]; then test_args+=(--coverage); fi
+if [[ ${OTTER_MANAGEMENT_COVERAGE:-0} == 1 ]]; then
+  test_args+=(--coverage)
+  if [[ -n ${OTTER_MANAGEMENT_COVERAGE_DIRECTORY:-} ]]; then
+    test_args+=("--coverage.reportsDirectory=$OTTER_MANAGEMENT_COVERAGE_DIRECTORY")
+  fi
+fi
 step management pnpm --dir "$MANAGEMENT" test:int \
   "${test_args[@]}" --reporter=default --reporter=junit --outputFile.junit="$ARTIFACTS/management.junit.xml"
 step management-report python3 -I - "$ARTIFACTS/management.junit.xml" "${REQUIRED_SUITES[@]}" <<'PY'

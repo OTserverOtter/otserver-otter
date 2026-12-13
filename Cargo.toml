@@ -1,6 +1,6 @@
 [package]
 name = "otserver-otter"
-version = "0.4.0"
+version = "0.20.0"
 edition = "2024"
 license = "AGPL-3.0"
 homepage = "https://otserver.org"
@@ -16,7 +16,7 @@ clap = { version = "4.5", features = ["derive"] }
 ed25519-dalek = { version = "2.2", features = ["pem"] }
 native-tls = "0.2"
 oui-data = "0.2.1"
-reqwest = { version = "0.13", default-features = false, features = ["multipart", "native-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["multipart", "native-tls", "stream"] }
 rfd = { version = "0.15", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -33,6 +33,9 @@ iec61850-client = { version = "0.2", default-features = false, features = ["std"
 iec61850-mms = { version = "0.2", default-features = false, features = ["std"] }
 iec61850-model = { version = "0.2", default-features = false, features = ["std"] }
 jsonschema = { version = "0.58.6", default-features = false }
+micro-otter = { path = "micro-otter", default-features = false, features = ["collect", "client", "server"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls-pki-types = "1"
 
 
 [target.'cfg(windows)'.dependencies]
@@ -64,6 +67,8 @@ winresource = { version = "0.1", default-features = false }
 tokio = { version = "1", features = ["test-util"] }
 async-opcua = { version = "0.19", features = ["server"] }
 iec61850-server = { version = "0.2", default-features = false, features = ["std", "full-server"] }
+micro-otter = { path = "micro-otter", default-features = false, features = ["server"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Security"] }

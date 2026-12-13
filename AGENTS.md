@@ -162,6 +162,9 @@ instructions are in `README.md`; detailed operator and development guidance foll
   and flush the final nonempty batch before starting any scan probes. Stop capture on policy change,
   revocation, lease loss, adapter change, or site blocking. Coordinate schema changes with OTserver
   and `otter_management.md`.
+- The embedded inventory listener has a separate one-hour policy lease, renewed by controller
+  polls and run heartbeats. Keep serving the last applied settings when refresh fails or expires.
+  Report the stale lease, and stop the listener and remove its managed password on explicit disable.
 - Persist managed assignment state before starting probes; uncertain interrupted discovery must not
   be replayed. Resume saved uploads/finish by run/import ID. Keep lease heartbeats during scans and
   uploads; cancellation, lease loss, terminal responses, or rejected authentication must prevent stale
@@ -296,9 +299,30 @@ Managed Modbus TCP disablement requires scanner version 0.20.0 or newer; managem
 `--disable-pn-epm` and `disablePnEpm` independently disable PROFINET PNIO EPM/record reads while
 leaving DCP enabled; the GUI exposes a matching toggle.
 `--self-report`, `selfReport`, and the GUI toggle are disabled by default; when enabled, Otter
-collects local host OS, SMBIOS/DMI hardware, hypervisor, timezone, and adapter facts as a
-`self-report` observation without `raw.serialClaim` or credentials. Managed `selfReport: true`
-requires the `self-report-v1` capability; management omits `selfReport: false`.
+collects full local host inventory (`identity`, `hardware`, `os`, `network`, `software`, `security`)
+via the embedded `micro-otter` submodule library and exports a `self-report` observation with
+normalized `fields`, backward-compatible `raw` summary keys, and the canonical Micro-Otter
+`inventory-v1` document in `raw.microOtterInventory` (without `raw.serialClaim` or credentials).
+Managed `selfReport: true` requires the `self-report-v1` capability; Otter also advertises
+`self-report-v2` to signal the embedded `raw.microOtterInventory` document. Management omits
+`selfReport: false`.
+
+`--micro-otter`, `microOtter`, and the GUI toggle are disabled by default; when enabled, Otter
+queries remote Micro-Otter agents over mandatory Post-Quantum TLS 1.3 (`X25519MLKEM768` +
+`ML-DSA-65`, `GET /api/v1/all`, default TCP 7984) with `none`, `password` (HTTP Basic), or
+`mtls_pq` authentication. Optional `microOtterCaPem` or `microOtterPinnedFingerprints` (mapping
+IPv4 or `"*"` to 64-hex SHA-256 leaf fingerprints) tighten server trust to a CA bundle or leaf
+pin; when neither is configured for a target, Otter accepts any valid, in-window `ML-DSA-65`
+server certificate over mandatory PQ-TLS 1.3 (`trustMode: "unpinned"`). Optional
+`microOtterPort`, `microOtterAuthMode`, `microOtterTargets`, and `microOtterTimeoutSeconds` configure
+scope and transport; `microOtterCredentials` (encrypted in managed scans, never exported or logged)
+supplies `password` or `mtls_pq` credentials. Every response is validated against
+`micro-otter/contracts/inventory-v1.schema.json`, recursively sanitized for secret-like keys, and
+exported as a `micro-otter` observation without `raw.serialClaim`. Managed Micro-Otter options
+require the `micro-otter-v1` capability; management omits `microOtter: false`.
+Host inventories have an 8 MiB compact JSON limit and share the 500 MiB scan export budget
+in `contracts/scan-size-limits.json`. Budget omissions make the scan partial and are listed in
+its warnings. Preserve evidence from other protocols when dropping an oversized inventory.
 
 ADS discovery uses `adsTargetNetIds` to map target IPv4 strings to their six-octet AMS NetIDs when
 UDP ServerInfo is unavailable, `adsSourceNetId` to override the scanner NetID derived from the local
@@ -550,6 +574,8 @@ It owns its replica set/upload directory and ignores caller and `.env` database 
 Coverage includes enrollment/inventory, configurations/secrets, run lifecycle, scheduling, sync/queued
 imports, authorization, auditing, rotation, and revocation. Managed tests
 disable discovery probes; protocol interoperability remains the separate lab's responsibility.
+For concurrent local coverage runs, set `OTTER_MANAGEMENT_COVERAGE_DIRECTORY` to a separate
+report directory for each run. CI uses the management checkout's `coverage/` directory.
 Any failed stage fails the gate; preserve stage logs, MongoDB logs, and management JUnit reports.
 
 ## Generated Files
@@ -597,6 +623,10 @@ Reports live under `lab/artifacts/controller.*/` and record both source revision
 binary digest. PRs, main and release tags use the management SHA committed in
 `.github/workflows/controller.yml`. Update the pin by PR. Manual paired runs accept an explicit
 40-character management SHA; only the weekly compatibility check follows management `main`.
+Otter CI opts into `OTTER_MANAGEMENT_LEGACY_BASELINE=1` only for `c2f96eeb456761d958446ef537e957f0426f4269`,
+which predates the six Micro-Otter suites. The seven baseline suites still must run without skips.
+The baseline uses its own pinned Otter contract fixtures and runs the candidate scanner from a separate checkout.
+Current management CI requires all 13 suites without skips and retains its application coverage gate.
 Release/tag runs require the baseline pair, and only stable tags on main's history can publish.
 Keep `contracts/scanner-config-fields.json` in sync with serialized `ScannerConfig` field names;
 the Rust roundtrip test checks the fixture and management checks profile/credential coverage.

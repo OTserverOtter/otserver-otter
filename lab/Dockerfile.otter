@@ -4,6 +4,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY build.rs otter-update-public.pem ./
 COPY src ./src
 COPY contracts ./contracts
+COPY micro-otter ./micro-otter
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
     cargo build --locked --release --no-default-features \

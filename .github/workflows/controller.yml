@@ -41,13 +41,24 @@ jobs:
           ref: ${{ env.MANAGEMENT_REF }}
           path: management
           persist-credentials: false
-      - name: Initialize OTserver metadata submodule
-        run: git -C management submodule update --init --depth=1 otserver-metadata
+      - name: Prepare management test fixtures
+        id: layout
+        run: |
+          git -C management submodule update --init --depth=1 otserver-metadata
+          if [[ "$MANAGEMENT_REF" == c2f96eeb456761d958446ef537e957f0426f4269 ]]; then
+            git -C management submodule update --init --depth=1 otserver-otter
+            echo 'otter_path=otter-under-test' >> "$GITHUB_OUTPUT"
+            echo 'legacy_baseline=1' >> "$GITHUB_OUTPUT"
+          else
+            echo 'otter_path=management/otserver-otter' >> "$GITHUB_OUTPUT"
+            echo 'legacy_baseline=0' >> "$GITHUB_OUTPUT"
+          fi
       - name: Checkout the Otter revision under test
         uses: actions/checkout@v6
         with:
-          path: management/otserver-otter
+          path: ${{ steps.layout.outputs.otter_path }}
           fetch-depth: 0
+          submodules: recursive
           persist-credentials: false
       - uses: pnpm/action-setup@v6
         with:
@@ -65,12 +76,14 @@ jobs:
       - name: Run Otter controller integration gate
         env:
           OTTER_MANAGEMENT_SKIP_UI: '1'
-        run: ./management/otserver-otter/lab/test-controller.sh
+          OTTER_MANAGEMENT_LEGACY_BASELINE: ${{ steps.layout.outputs.legacy_baseline }}
+          OTTER_CHECKOUT: ${{ steps.layout.outputs.otter_path }}
+        run: '"$OTTER_CHECKOUT/lab/test-controller.sh" ./management'
       - name: Upload integration reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: otter-controller-integration
-          path: management/otserver-otter/lab/artifacts/controller.*/
+          path: ${{ steps.layout.outputs.otter_path }}/lab/artifacts/controller.*/
           if-no-files-found: ignore
           retention-days: 7

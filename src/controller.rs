@@ -7,6 +7,9 @@ mod tests;
 
 use crate::{HttpOptions, ScanArgs, ScanOptions, ScannerConfig, resolve_scan, scan};
 use clap::Args;
+use otserver_otter::internal_micro_otter::{
+    InternalMicroOtterPolicy, InternalMicroOtterRuntime, InternalMicroOtterStatus,
+};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 #[derive(Args)]
@@ -154,7 +158,7 @@ struct ScannerReport {
     build_target: &'static str,
     os_version: String,
     binary_digest: String,
-    capabilities: [&'static str; 5],
+    capabilities: &'static [&'static str],
     interfaces: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     computer_name: Option<String>,
@@ -163,6 +167,10 @@ struct ScannerReport {
     passive_dropped: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     passive_status: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    internal_micro_otter: Option<InternalMicroOtterStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    micro_otter_client_cert: Option<otserver_otter::micro_otter::ManagedClientCertificateStatus>,
 }
 
 #[cfg(target_os = "linux")]
@@ -271,18 +279,26 @@ fn scanner_report() -> Result<ScannerReport, Error> {
         build_target: otserver_otter::update::BUILD_TARGET,
         os_version: os_version(),
         binary_digest: current_binary_digest()?,
-        capabilities: [
+        capabilities: &[
             "scan-v2",
             "controller-v1",
             "update-v1",
             "passive-v1",
             "self-report-v1",
+            "self-report-v2",
+            "self-report-config-v1",
+            "micro-otter-v1",
+            "micro-otter-client-cert-v1",
+            "internal-micro-otter-v1",
+            "internal-micro-otter-lease-v1",
         ],
         interfaces,
         computer_name,
         network_adapters,
         passive_dropped: None,
         passive_status: None,
+        internal_micro_otter: None,
+        micro_otter_client_cert: None,
     })
 }
 
@@ -331,6 +347,25 @@ enum Poll {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MicroOtterClientCertRequest {
+    request_id: String,
+    #[serde(default)]
+    action: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PollResponse {
+    #[serde(flatten)]
+    action: Poll,
+    #[serde(flatten)]
+    embedded: EmbeddedPolicyResponse,
+    #[serde(default)]
+    micro_otter_client_cert_request: Option<MicroOtterClientCertRequest>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateAssignment {
     id: String,
@@ -355,6 +390,92 @@ struct Assignment {
 struct Heartbeat {
     cancel_requested: bool,
     lease_expires_at: Option<String>,
+    #[serde(flatten)]
+    embedded: EmbeddedPolicyResponse,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EmbeddedPolicyResponse {
+    internal_micro_otter: Option<Value>,
+    internal_micro_otter_lease: Option<Value>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EmbeddedPolicyLease {
+    revision: String,
+    expires_at: String,
+}
+
+#[derive(Clone)]
+struct EmbeddedPolicyRefresh {
+    policy: Option<InternalMicroOtterPolicy>,
+    lease: Option<(EmbeddedPolicyLease, Instant)>,
+}
+
+struct EmbeddedInventory {
+    refresh: watch::Sender<Option<EmbeddedPolicyRefresh>>,
+    status: watch::Receiver<(InternalMicroOtterStatus, Option<Instant>)>,
+    refresh_failed: AtomicBool,
+}
+
+impl EmbeddedInventory {
+    fn start(mut runtime: InternalMicroOtterRuntime) -> (Self, tokio::task::JoinHandle<()>) {
+        let (refresh, mut incoming) = watch::channel::<Option<EmbeddedPolicyRefresh>>(None);
+        let (outgoing, status) = watch::channel((runtime.status().clone(), None));
+        let worker = tokio::spawn(async move {
+            let mut applied: Option<(EmbeddedPolicyLease, Instant)> = None;
+            while incoming.changed().await.is_ok() {
+                let refresh = incoming.borrow_and_update().clone();
+                let Some(refresh) = refresh else { continue };
+                let accepted = if refresh
+                    .lease
+                    .as_ref()
+                    .is_some_and(|(_, deadline)| *deadline <= Instant::now())
+                {
+                    false
+                } else if let Some(policy) = &refresh.policy {
+                    runtime.reconcile_policy(Some(policy)).await
+                } else {
+                    matches!((&applied, &refresh.lease),
+                        (Some((previous, _)), Some((next, _))) if previous.revision == next.revision)
+                };
+                if accepted {
+                    applied = refresh.lease;
+                } else if runtime.status().state == "error" {
+                    // A failed rollback or disable cleanup cannot acknowledge an applied revision.
+                    applied = None;
+                }
+                let mut status = runtime.status().clone();
+                if let Some((lease, _)) = &applied {
+                    status.policy_revision = Some(lease.revision.clone());
+                    status.policy_expires_at = Some(lease.expires_at.clone());
+                }
+                status.policy_stale = Some(!accepted);
+                outgoing.send_replace((status, applied.as_ref().map(|(_, deadline)| *deadline)));
+            }
+            runtime.stop().await;
+        });
+        (
+            Self {
+                refresh,
+                status,
+                refresh_failed: AtomicBool::new(false),
+            },
+            worker,
+        )
+    }
+
+    fn report(&self) -> InternalMicroOtterStatus {
+        let (mut status, deadline) = self.status.borrow().clone();
+        status.policy_stale = Some(
+            status.policy_stale.unwrap_or(false)
+                || self.refresh_failed.load(Ordering::Relaxed)
+                || deadline.is_some_and(|deadline| deadline <= Instant::now()),
+        );
+        status
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -401,6 +522,10 @@ struct State {
     pending_imports: Vec<PendingImport>,
     #[serde(default)]
     settings: Settings,
+    #[serde(default)]
+    micro_otter_client_cert_request_id: Option<String>,
+    #[serde(default)]
+    micro_otter_client_cert_error: Option<String>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -492,6 +617,7 @@ struct Api {
     // Server clock minus local clock in seconds, estimated from HTTP Date headers.
     clock_skew_seconds: std::sync::atomic::AtomicI64,
     retry_after_seconds: AtomicU64,
+    embedded: Option<EmbeddedInventory>,
 }
 
 fn base_url(input: &str) -> Result<Url, Error> {
@@ -616,6 +742,7 @@ impl Api {
             log: log::Log::default(),
             clock_skew_seconds: std::sync::atomic::AtomicI64::new(0),
             retry_after_seconds: AtomicU64::new(0),
+            embedded: None,
             client,
         })
     }
@@ -864,12 +991,15 @@ impl Api {
     }
 
     async fn heartbeat(&self, id: &str, progress: u8) -> Result<Instant, Error> {
-        let response: Heartbeat = self
-            .post(
-                &format!("api/otter/v1/runs/{id}/heartbeat"),
-                json!({"progress": progress}),
-            )
-            .await?;
+        let mut report = json!({"progress": progress});
+        if let Some(embedded) = &self.embedded {
+            report["internalMicroOtter"] = json!(embedded.report());
+        }
+        let response = self
+            .post(&format!("api/otter/v1/runs/{id}/heartbeat"), report)
+            .await;
+        let response: Heartbeat = self.embedded_response(response)?;
+        self.refresh_embedded(response.embedded);
         if response.cancel_requested {
             return Err(Error::Local("cancelled"));
         }
@@ -880,22 +1010,78 @@ impl Api {
         )
     }
 
+    fn embedded_response<T>(&self, response: Result<T, Error>) -> Result<T, Error> {
+        if response.is_err()
+            && let Some(embedded) = &self.embedded
+        {
+            embedded.refresh_failed.store(true, Ordering::Relaxed);
+        }
+        response
+    }
+
+    fn refresh_embedded(&self, response: EmbeddedPolicyResponse) {
+        let Some(embedded) = &self.embedded else {
+            return;
+        };
+        let refresh = (|| {
+            let lease = match response.internal_micro_otter_lease {
+                Some(value) => {
+                    let lease: EmbeddedPolicyLease = serde_json::from_value(value).ok()?;
+                    if lease.revision.len() != 64
+                        || !lease.revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    {
+                        return None;
+                    }
+                    let server_now = OffsetDateTime::now_utc()
+                        + time::Duration::seconds(self.clock_skew_seconds.load(Ordering::Relaxed));
+                    let remaining =
+                        Duration::try_from(expires_at(&lease.expires_at).ok()? - server_now)
+                            .ok()?;
+                    let deadline = Instant::now().checked_add(remaining)?;
+                    Some((lease, deadline))
+                }
+                None => None,
+            };
+            let policy = match response.internal_micro_otter {
+                Some(value) => {
+                    // A missing enabled flag is not an explicit disable.
+                    value.get("enabled")?.as_bool()?;
+                    Some(serde_json::from_value(value).ok()?)
+                }
+                None if lease.is_some() => None,
+                None => return None,
+            };
+            Some(EmbeddedPolicyRefresh { policy, lease })
+        })();
+        embedded
+            .refresh_failed
+            .store(refresh.is_none(), Ordering::Relaxed);
+        if let Some(refresh) = refresh {
+            embedded.refresh.send_replace(Some(refresh));
+        }
+    }
+
     async fn upload(
         &self,
         id: &str,
         path: &std::path::Path,
         queued: bool,
     ) -> Result<crate::ImportDocument, Error> {
-        let data = tokio::fs::read(path)
-            .await
-            .map_err(|_| Error::Local("Could not read retained scan result."))?;
+        let file = crate::scan_upload_part(path).await.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                Error::Local(
+                    "Retained scan result exceeds the upload limit or is not a regular file.",
+                )
+            } else {
+                Error::Local("Could not read retained scan result.")
+            }
+        })?;
         let metadata = import_metadata(id, queued);
         let form = reqwest::multipart::Form::new()
             .text("_payload", metadata.to_string())
             .part(
                 "file",
-                reqwest::multipart::Part::bytes(data)
-                    .file_name("otserver-scan.json")
+                file.file_name("otserver-scan.json")
                     .mime_str("application/json")
                     .map_err(|_| Error::Invalid)?,
             );
@@ -1463,10 +1649,20 @@ async fn decode<T: serde::de::DeserializeOwned>(
         .map_err(|_| Error::Invalid)
 }
 
+#[cfg(test)]
 fn mapped_config(
     assignment: &Assignment,
     api: &Api,
     scanner: &Scanner,
+) -> Result<ScannerConfig, Error> {
+    mapped_config_with_state_dir(assignment, api, scanner, None)
+}
+
+fn mapped_config_with_state_dir(
+    assignment: &Assignment,
+    api: &Api,
+    scanner: &Scanner,
+    state_dir: Option<&std::path::Path>,
 ) -> Result<ScannerConfig, Error> {
     if !valid_id(&assignment.id) || assignment.upload_path != "/api/asset-imports" {
         return Err(Error::Local(
@@ -1510,10 +1706,18 @@ fn mapped_config(
         "noLldp",
         "noCdp",
         "selfReport",
+        "selfReportConfig",
         "opcuaPorts",
         "adsSourceNetId",
         "adsTargetNetIds",
         "adsPorts",
+        "microOtter",
+        "microOtterPort",
+        "microOtterAuthMode",
+        "microOtterTargets",
+        "microOtterTimeoutSeconds",
+        "microOtterCaPem",
+        "microOtterPinnedFingerprints",
     ];
     if configuration
         .keys()
@@ -1606,7 +1810,14 @@ fn mapped_config(
         "Managed protocol credentials must be an object.",
     ))?;
     if credentials.keys().any(|key| {
-        !["snmp", "opcuaCredentials", "opcuaUsername", "opcuaPassword"].contains(&key.as_str())
+        ![
+            "snmp",
+            "opcuaCredentials",
+            "opcuaUsername",
+            "opcuaPassword",
+            "microOtterCredentials",
+        ]
+        .contains(&key.as_str())
     }) {
         return Err(Error::Local(
             "Managed protocol credentials contain an unsupported credential option.",
@@ -1615,12 +1826,20 @@ fn mapped_config(
     let secrets: ScannerConfig = serde_json::from_value(assignment.credentials.clone())
         .map_err(|_| Error::Local("Managed protocol credentials have invalid field types."))?;
     for (key, value) in credentials {
-        if matches!(key.as_str(), "snmp" | "opcuaCredentials") {
+        if matches!(
+            key.as_str(),
+            "snmp" | "opcuaCredentials" | "microOtterCredentials"
+        ) {
+            let max_entries = if key == "microOtterCredentials" {
+                otserver_otter::micro_otter::MAX_CREDENTIALS
+            } else {
+                32
+            };
             let entries: Vec<&Value> = match value {
                 Value::Array(entries) => entries.iter().collect(),
                 entry => vec![entry],
             };
-            if entries.len() > 32
+            if entries.len() > max_entries
                 || entries.iter().any(|entry| {
                     entry.as_object().is_none_or(|fields| {
                         fields
@@ -1630,7 +1849,7 @@ fn mapped_config(
                 })
             {
                 return Err(Error::Local(
-                    "Managed SNMP or OPC UA credentials contain invalid entries or exceed their size limits.",
+                    "Managed SNMP, OPC UA, or Micro-Otter credentials contain invalid entries or exceed their size limits.",
                 ));
             }
         } else if !bounded_secret(key, value) {
@@ -1643,6 +1862,74 @@ fn mapped_config(
     config.opcua_credentials = secrets.opcua_credentials;
     config.opcua_username = secrets.opcua_username;
     config.opcua_password = secrets.opcua_password;
+    config.micro_otter_credentials = secrets.micro_otter_credentials;
+    if let Some(state_dir) = state_dir
+        && config.micro_otter == Some(true)
+        && config.micro_otter_auth_mode == Some(otserver_otter::micro_otter::AuthMode::MtlsPq)
+    {
+        let has_mtls = config
+            .micro_otter_credentials
+            .as_ref()
+            .map(otserver_otter::micro_otter::Credentials::to_vec)
+            .unwrap_or_default()
+            .iter()
+            .any(|cred| {
+                otserver_otter::micro_otter::resolve_credential_mode(
+                    cred,
+                    config.micro_otter_auth_mode,
+                ) == Ok(otserver_otter::micro_otter::AuthMode::MtlsPq)
+            });
+        if !has_mtls {
+            otserver_otter::micro_otter::ensure_managed_client_cert(
+                state_dir,
+                &scanner.name,
+                false,
+            )
+            .map_err(|_| {
+                Error::Local("Could not initialize scanner-managed Micro-Otter client certificate.")
+            })?;
+            let managed_cred = otserver_otter::micro_otter::load_managed_client_credential(
+                state_dir,
+            )
+            .map_err(|_| {
+                Error::Local("Could not load scanner-managed Micro-Otter client certificate.")
+            })?;
+            let mut creds = config
+                .micro_otter_credentials
+                .take()
+                .map(|c| c.to_vec())
+                .unwrap_or_default();
+            creds.push(managed_cred);
+            config.micro_otter_credentials =
+                Some(otserver_otter::micro_otter::Credentials::Multiple(creds));
+        }
+    }
+    let micro_otter_settings = otserver_otter::micro_otter::ProbeSettings {
+        enabled: config.micro_otter.unwrap_or(false),
+        port: config
+            .micro_otter_port
+            .unwrap_or(otserver_otter::micro_otter::DEFAULT_PORT),
+        auth_mode: config.micro_otter_auth_mode,
+        targets: config.micro_otter_targets.clone().unwrap_or_default(),
+        timeout_seconds: config
+            .micro_otter_timeout_seconds
+            .unwrap_or(otserver_otter::micro_otter::DEFAULT_TIMEOUT_SECONDS),
+        ca_pem: config.micro_otter_ca_pem.clone(),
+        pinned_fingerprints: config
+            .micro_otter_pinned_fingerprints
+            .clone()
+            .unwrap_or_default(),
+        credentials: config
+            .micro_otter_credentials
+            .as_ref()
+            .map(otserver_otter::micro_otter::Credentials::to_vec)
+            .unwrap_or_default(),
+    };
+    micro_otter_settings.validate().map_err(|_| {
+        Error::Local(
+            "Managed Micro-Otter settings or credentials are invalid. Check trust anchors (CA PEM or pinned fingerprints), port, timeout, targets, and authentication mode.",
+        )
+    })?;
     if let Some(settings) = &config.snmp {
         let settings = settings.to_vec();
         if settings.len() > 32
@@ -1663,14 +1950,15 @@ fn mapped_config(
 }
 
 fn bounded_secret(key: &str, value: &Value) -> bool {
-    value.as_str().is_some_and(|value| {
-        value.len()
-            <= if key.to_ascii_lowercase().contains("password") {
-                4096
-            } else {
-                512
-            }
-    })
+    let lower = key.to_ascii_lowercase();
+    let limit = if lower.contains("pem") {
+        otserver_otter::micro_otter::MAX_PEM_BYTES
+    } else if lower.contains("password") {
+        4096
+    } else {
+        512
+    };
+    value.as_str().is_some_and(|value| value.len() <= limit)
 }
 
 fn scan_options(mut config: ScannerConfig, output: PathBuf) -> Result<ScanOptions, Error> {
@@ -1905,10 +2193,11 @@ async fn execute(
     }
     let path = store.result_path(id);
     if phase == Phase::Assigned {
-        let config = match mapped_config(
+        let config = match mapped_config_with_state_dir(
             &assignment,
             api,
             state.scanner.as_ref().ok_or(Error::Invalid)?,
+            Some(store.path()),
         ) {
             Ok(config) => config,
             Err(error) => {
@@ -2534,8 +2823,13 @@ async fn run_initialized(
     eprintln!("Polling controller.");
     let settings = state.settings.clone();
     let mut passive = PassiveSession::default();
+    let runtime = InternalMicroOtterRuntime::new(
+        otserver_otter::internal_micro_otter::resolve_internal_paths(Some(store.path())),
+    );
+    let (embedded, embedded_worker) = EmbeddedInventory::start(runtime);
+    api.embedded = Some(embedded);
     loop {
-        let delay = poll_once(
+        let delay = match poll_once(
             &mut api,
             &store,
             &mut state,
@@ -2543,7 +2837,15 @@ async fn run_initialized(
             settings.poll_seconds,
             settings.file_credentials,
         )
-        .await?;
+        .await
+        {
+            Ok(delay) => delay,
+            Err(error) => {
+                api.embedded.take();
+                let _ = embedded_worker.await;
+                return Err(error);
+            }
+        };
         tokio::time::sleep(delay).await;
     }
 }
@@ -2743,8 +3045,57 @@ async fn poll_once(
         }
         let mut report = scanner_report()?;
         passive.decorate_report(&mut report);
-        let poll: Poll = api.post("api/otter/v1/poll", json!(report)).await?;
-        match poll {
+        if let Some(embedded) = &api.embedded {
+            report.internal_micro_otter = Some(embedded.report());
+        }
+        let mut client_cert_status =
+            otserver_otter::micro_otter::inspect_managed_client_cert(store.path());
+        if let Some(err) = state.micro_otter_client_cert_error.clone()
+            && client_cert_status.state != "ready"
+        {
+            client_cert_status = otserver_otter::micro_otter::ManagedClientCertificateStatus::error(
+                err,
+                state.micro_otter_client_cert_request_id.clone(),
+            );
+        } else {
+            client_cert_status.request_id = state.micro_otter_client_cert_request_id.clone();
+        }
+        report.micro_otter_client_cert = Some(client_cert_status);
+        let poll: PollResponse = api.embedded_response(api.post("api/otter/v1/poll", json!(report)).await)?;
+        api.refresh_embedded(poll.embedded);
+        let mut cert_updated = false;
+        if let Some(cert_req) = poll.micro_otter_client_cert_request
+            && !cert_req.request_id.trim().is_empty()
+            && cert_req.request_id.len() <= 128
+            && state.micro_otter_client_cert_request_id.as_deref()
+                != Some(cert_req.request_id.as_str())
+        {
+            let force_regenerate = cert_req.action == "regenerate";
+            let common_name = state
+                .scanner
+                .as_ref()
+                .map(|scanner| scanner.name.as_str())
+                .unwrap_or("otserver-otter");
+            match otserver_otter::micro_otter::ensure_managed_client_cert(
+                store.path(),
+                common_name,
+                force_regenerate,
+            ) {
+                Ok(_) => {
+                    state.micro_otter_client_cert_error = None;
+                }
+                Err(error) => {
+                    store.log.warn(&format!(
+                        "Could not generate Micro-Otter client certificates: {error}"
+                    ));
+                    state.micro_otter_client_cert_error = Some(error);
+                }
+            }
+            state.micro_otter_client_cert_request_id = Some(cert_req.request_id);
+            store.save(state)?;
+            cert_updated = true;
+        }
+        match poll.action {
             Poll::Idle {
                 retry_after_seconds,
                 passive: policy,
@@ -2772,7 +3123,11 @@ async fn poll_once(
                 }
                 passive.idle(api, store, policy).await?;
                 imports(api, store, state).await?;
-                Ok(retry_after_seconds.clamp(poll_seconds, 300))
+                Ok(if cert_updated {
+                    1
+                } else {
+                    retry_after_seconds.clamp(poll_seconds, 300)
+                })
             }
             Poll::Cancel { run_id } => {
                 passive.discard(&store.log, "disabled").await;
