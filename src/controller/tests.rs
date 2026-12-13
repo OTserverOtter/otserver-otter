@@ -2889,3 +2889,51 @@ fn managed_profile_limits_reject_oversized_and_malformed_values() {
         assert!(mapped_config(&job, &api, &scanner()).is_err());
     }
 }
+
+#[test]
+fn managed_mtls_without_explicit_credentials_generates_scanner_client_cert() {
+    let api = Api::new(
+        base_url("https://otserver.example").unwrap(),
+        &HttpOptions::default(),
+    )
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "otter-controller-mtls-cert-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut job = assignment(&api);
+    job.configuration["microOtter"] = json!(true);
+    job.configuration["microOtterAuthMode"] = json!("mtls_pq");
+    job.credentials = json!({});
+
+    // Without state_dir, missing mTLS credentials still fail closed.
+    assert!(mapped_config(&job, &api, &scanner()).is_err());
+
+    // With state_dir, scanner auto-generates and loads its managed ML-DSA-65 client cert.
+    let config = mapped_config_with_state_dir(&job, &api, &scanner(), Some(&dir)).unwrap();
+    let creds = config
+        .micro_otter_credentials
+        .expect("scanner-managed mTLS credential")
+        .to_vec();
+    assert_eq!(creds.len(), 1);
+    assert_eq!(
+        creds[0].auth_mode,
+        Some(otserver_otter::micro_otter::AuthMode::MtlsPq)
+    );
+    assert!(creds[0]
+        .client_cert_pem
+        .as_deref()
+        .unwrap()
+        .contains("BEGIN CERTIFICATE"));
+    assert!(creds[0]
+        .client_key_pem
+        .as_deref()
+        .unwrap()
+        .contains("BEGIN PRIVATE KEY"));
+
+    let inspected = otserver_otter::micro_otter::inspect_managed_client_cert(&dir);
+    assert_eq!(inspected.state, "ready");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1812,6 +1812,285 @@ fn sanitize_error_detail(raw: &str) -> String {
     clean_text(raw).unwrap_or_else(|| "Micro-Otter request failed.".into())
 }
 
+/// Default validity period (in days) for scanner-generated ML-DSA-65 client CA certificates.
+pub const MANAGED_CLIENT_CA_VALIDITY_DAYS: i64 = 3650;
+/// Default validity period (in days) for scanner-generated ML-DSA-65 client leaf certificates.
+pub const MANAGED_CLIENT_CERT_VALIDITY_DAYS: i64 = 365;
+
+/// Credential-safe status of a scanner's locally generated ML-DSA-65 client certificate material.
+/// Private keys (`ca.key.pem`, `client.key.pem`) never leave the scanner.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedClientCertificateStatus {
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_cert_pem: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_cert_pem: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ManagedClientCertificateStatus {
+    pub fn uninitialized() -> Self {
+        Self {
+            state: "uninitialized".to_string(),
+            ca_cert_pem: None,
+            client_cert_pem: None,
+            ca_fingerprint: None,
+            client_fingerprint: None,
+            expires_at: None,
+            request_id: None,
+            error: None,
+        }
+    }
+
+    pub fn error(message: impl Into<String>, request_id: Option<String>) -> Self {
+        Self {
+            state: "error".to_string(),
+            request_id,
+            error: Some(message.into()),
+            ..Self::uninitialized()
+        }
+    }
+}
+
+/// Returns the directory holding a scanner's managed ML-DSA-65 Micro-Otter client certificates.
+pub fn client_tls_dir(base_dir: &std::path::Path) -> std::path::PathBuf {
+    base_dir.join("micro-otter").join("client-tls")
+}
+
+fn client_tls_paths(
+    base_dir: &std::path::Path,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let dir = client_tls_dir(base_dir);
+    (
+        dir.join("ca.crt.pem"),
+        dir.join("ca.key.pem"),
+        dir.join("client.crt.pem"),
+        dir.join("client.key.pem"),
+    )
+}
+
+fn write_managed_pem(
+    path: &std::path::Path,
+    contents: &[u8],
+    is_secret: bool,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("Could not create client TLS directory: {err}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(if is_secret { 0o600 } else { 0o644 });
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|err| format!("Could not write client TLS file: {err}"))?;
+    std::io::Write::write_all(&mut file, contents)
+        .map_err(|err| format!("Could not write client TLS file: {err}"))?;
+    file.sync_all()
+        .map_err(|err| format!("Could not sync client TLS file: {err}"))?;
+    #[cfg(unix)]
+    if is_secret {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("Could not restrict client TLS key permissions: {err}"))?;
+    }
+    #[cfg(not(unix))]
+    let _ = is_secret;
+    Ok(())
+}
+
+fn inspect_pem_cert(
+    path: &std::path::Path,
+) -> Result<(String, micro_otter::pq_tls::CertificateInfo), String> {
+    use rustls_pki_types::CertificateDer;
+    use rustls_pki_types::pem::PemObject;
+
+    let pem = std::fs::read_to_string(path)
+        .map_err(|err| format!("Could not read certificate PEM: {err}"))?;
+    let der = CertificateDer::from_pem_slice(pem.as_bytes())
+        .map_err(|err| format!("Could not parse certificate PEM: {err}"))?;
+    let info = micro_otter::pq_tls::inspect_and_validate_der(der.as_ref(), path)
+        .map_err(|err| format!("Certificate validation failed: {err}"))?;
+    Ok((pem, info))
+}
+
+/// Inspects existing scanner-managed ML-DSA-65 client certificates without mutating disk state.
+pub fn inspect_managed_client_cert(base_dir: &std::path::Path) -> ManagedClientCertificateStatus {
+    let (ca_cert_path, _ca_key_path, client_cert_path, client_key_path) =
+        client_tls_paths(base_dir);
+    if !ca_cert_path.exists() && !client_cert_path.exists() && !client_key_path.exists() {
+        return ManagedClientCertificateStatus::uninitialized();
+    }
+    if !client_key_path.exists() {
+        return ManagedClientCertificateStatus::error(
+            "Managed Micro-Otter client private key is missing.",
+            None,
+        );
+    }
+    let (ca_pem, ca_info) = match inspect_pem_cert(&ca_cert_path) {
+        Ok(pair) => pair,
+        Err(err) => return ManagedClientCertificateStatus::error(err, None),
+    };
+    let (client_pem, client_info) = match inspect_pem_cert(&client_cert_path) {
+        Ok(pair) => pair,
+        Err(err) => return ManagedClientCertificateStatus::error(err, None),
+    };
+    if let Err(err) = std::fs::read_to_string(&client_key_path)
+        .map_err(|err| format!("Could not read client private key: {err}"))
+        .and_then(|key_pem| {
+            validate_pem(
+                "Managed Micro-Otter client private key",
+                &key_pem,
+                "-----BEGIN PRIVATE KEY-----",
+            )
+        })
+    {
+        return ManagedClientCertificateStatus::error(err, None);
+    }
+    let ca_fingerprint = validate_fingerprint(&ca_info.sha256_fingerprint)
+        .unwrap_or_else(|_| ca_info.sha256_fingerprint);
+    let client_fingerprint = validate_fingerprint(&client_info.sha256_fingerprint)
+        .unwrap_or_else(|_| client_info.sha256_fingerprint);
+    ManagedClientCertificateStatus {
+        state: "ready".to_string(),
+        ca_cert_pem: Some(ca_pem),
+        client_cert_pem: Some(client_pem),
+        ca_fingerprint: Some(ca_fingerprint),
+        client_fingerprint: Some(client_fingerprint),
+        expires_at: Some(client_info.not_after),
+        request_id: None,
+        error: None,
+    }
+}
+
+/// Ensures a scanner-local ML-DSA-65 client CA and client leaf certificate exist on disk.
+/// When `force_regenerate` is `false` and valid material is already present, reuses it.
+pub fn ensure_managed_client_cert(
+    base_dir: &std::path::Path,
+    common_name: &str,
+    force_regenerate: bool,
+) -> Result<ManagedClientCertificateStatus, String> {
+    if !force_regenerate {
+        let existing = inspect_managed_client_cert(base_dir);
+        if existing.state == "ready" {
+            return Ok(existing);
+        }
+    }
+
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+        IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_ML_DSA_65,
+    };
+
+    let sanitized_cn = common_name
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(64)
+        .collect::<String>();
+    let client_cn = if sanitized_cn.is_empty() {
+        "otserver-otter".to_string()
+    } else {
+        sanitized_cn
+    };
+    let ca_cn = format!("{client_cn} Micro-Otter Client CA");
+
+    let now = time::OffsetDateTime::now_utc();
+    let mut ca_params = CertificateParams::default();
+    let mut ca_dn = DistinguishedName::new();
+    ca_dn.push(DnType::CommonName, ca_cn);
+    ca_params.distinguished_name = ca_dn;
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    ca_params.not_before = now - time::Duration::minutes(5);
+    ca_params.not_after = now + time::Duration::days(MANAGED_CLIENT_CA_VALIDITY_DAYS);
+
+    let ca_key = KeyPair::generate_for(&PKCS_ML_DSA_65)
+        .map_err(|err| format!("Could not generate ML-DSA-65 client CA key: {err}"))?;
+    let ca_cert = ca_params
+        .self_signed(&ca_key)
+        .map_err(|err| format!("Could not self-sign ML-DSA-65 client CA: {err}"))?;
+    let issuer = Issuer::new(ca_params, &ca_key);
+
+    let mut client_params = CertificateParams::default();
+    let mut client_dn = DistinguishedName::new();
+    client_dn.push(DnType::CommonName, client_cn);
+    client_params.distinguished_name = client_dn;
+    client_params.is_ca = IsCa::NoCa;
+    client_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    client_params.not_before = now - time::Duration::minutes(5);
+    client_params.not_after = now + time::Duration::days(MANAGED_CLIENT_CERT_VALIDITY_DAYS);
+
+    let client_key = KeyPair::generate_for(&PKCS_ML_DSA_65)
+        .map_err(|err| format!("Could not generate ML-DSA-65 client key: {err}"))?;
+    let client_cert = client_params
+        .signed_by(&client_key, &issuer)
+        .map_err(|err| format!("Could not sign ML-DSA-65 client certificate: {err}"))?;
+
+    let (ca_cert_path, ca_key_path, client_cert_path, client_key_path) =
+        client_tls_paths(base_dir);
+    write_managed_pem(&ca_cert_path, ca_cert.pem().as_bytes(), false)?;
+    write_managed_pem(&ca_key_path, ca_key.serialize_pem().as_bytes(), true)?;
+    write_managed_pem(&client_cert_path, client_cert.pem().as_bytes(), false)?;
+    write_managed_pem(&client_key_path, client_key.serialize_pem().as_bytes(), true)?;
+
+    let status = inspect_managed_client_cert(base_dir);
+    if status.state != "ready" {
+        return Err(status
+            .error
+            .unwrap_or_else(|| "Generated client certificate failed validation.".into()));
+    }
+    Ok(status)
+}
+
+/// Loads the scanner's managed ML-DSA-65 client certificate and private key as a [`Credential`].
+pub fn load_managed_client_credential(base_dir: &std::path::Path) -> Result<Credential, String> {
+    let (_ca_cert_path, _ca_key_path, client_cert_path, client_key_path) =
+        client_tls_paths(base_dir);
+    let client_cert_pem = std::fs::read_to_string(&client_cert_path)
+        .map_err(|err| format!("Could not read managed client certificate: {err}"))?;
+    let client_key_pem = std::fs::read_to_string(&client_key_path)
+        .map_err(|err| format!("Could not read managed client private key: {err}"))?;
+    let credential = Credential {
+        auth_mode: Some(AuthMode::MtlsPq),
+        client_cert_pem: Some(client_cert_pem),
+        client_key_pem: Some(client_key_pem),
+        ..Credential::default()
+    };
+    validate_credential(&credential, Some(AuthMode::MtlsPq))?;
+    Ok(credential)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2717,5 +2996,112 @@ mod tests {
             "refused"
         ))));
         assert!(!is_no_response_error(&ClientError::Unauthorized));
+    }
+
+    #[tokio::test]
+    async fn managed_client_cert_generates_reuses_regenerates_and_authenticates_mtls() {
+        use micro_otter::cache::InventoryCache;
+        use micro_otter::collectors::{CollectorOutput, CollectorPayload};
+        use micro_otter::config::{
+            AuthMode as ServerAuthMode, AuthenticationConfig, Config as AgentConfig,
+            TlsConfig as AgentTlsConfig,
+        };
+        use micro_otter::overrides::OverrideEngine;
+        use micro_otter::server::HttpsServer;
+        use micro_otter::sources::SourceEvaluator;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "otter-managed-client-cert-test-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(inspect_managed_client_cert(&dir).state, "uninitialized");
+
+        let first = ensure_managed_client_cert(&dir, "plant-scanner-01", false).unwrap();
+        assert_eq!(first.state, "ready");
+        assert!(first.ca_cert_pem.as_deref().unwrap().contains("BEGIN CERTIFICATE"));
+        assert!(first.client_cert_pem.as_deref().unwrap().contains("BEGIN CERTIFICATE"));
+        assert_eq!(first.ca_fingerprint.as_deref().unwrap().len(), 64);
+        assert_eq!(first.client_fingerprint.as_deref().unwrap().len(), 64);
+        assert!(first.expires_at.is_some());
+
+        // Reuses existing valid certificates when force_regenerate is false.
+        let reused = ensure_managed_client_cert(&dir, "plant-scanner-01", false).unwrap();
+        assert_eq!(reused.ca_fingerprint, first.ca_fingerprint);
+        assert_eq!(reused.client_fingerprint, first.client_fingerprint);
+
+        // Regenerates fresh CA and client certificates when force_regenerate is true.
+        let rotated = ensure_managed_client_cert(&dir, "plant-scanner-01", true).unwrap();
+        assert_eq!(rotated.state, "ready");
+        assert_ne!(rotated.ca_fingerprint, first.ca_fingerprint);
+        assert_ne!(rotated.client_fingerprint, first.client_fingerprint);
+
+        // Verify live PQ-TLS 1.3 mTLS handshake against a Micro-Otter server trusting the generated CA.
+        let server_dir = dir.join("server");
+        std::fs::create_dir_all(&server_dir).unwrap();
+        let ca_path = server_dir.join("client-ca.pem");
+        std::fs::write(&ca_path, rotated.ca_cert_pem.as_deref().unwrap()).unwrap();
+
+        let mut cfg = AgentConfig::default();
+        cfg.server.listen_addresses = vec!["127.0.0.1".into()];
+        cfg.server.allowed_networks = vec!["127.0.0.0/8".into()];
+        cfg.server.port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        cfg.authentication = AuthenticationConfig {
+            mode: ServerAuthMode::MtlsPq,
+            username: DEFAULT_AUTH_USERNAME.into(),
+            password_file: None,
+        };
+        cfg.tls = AgentTlsConfig {
+            certificate_file: None,
+            private_key_file: None,
+            client_ca_file: Some(ca_path),
+        };
+        let cfg = Arc::new(cfg);
+        let sample = sample_inventory_document();
+        let evaluator = SourceEvaluator::new(cfg.commands.clone());
+        let override_engine = Arc::new(OverrideEngine::new(evaluator).unwrap());
+        let cache = Arc::new(InventoryCache::new(
+            sample.agent.clone(),
+            cfg.clone(),
+            override_engine,
+        ));
+        cache
+            .record_collector_success(
+                micro_otter::InventorySection::Identity,
+                CollectorOutput::ok(CollectorPayload::Identity(
+                    sample.identity.clone().unwrap(),
+                )),
+                chrono::Utc::now(),
+                1,
+            )
+            .await;
+
+        let server = HttpsServer::bind(cfg, cache, &server_dir).await.unwrap();
+        let port = server.local_addrs()[0].port();
+        let handle = server.start();
+
+        let cred = load_managed_client_credential(&dir).unwrap();
+        let settings = ProbeSettings {
+            enabled: true,
+            port,
+            auth_mode: Some(AuthMode::MtlsPq),
+            timeout_seconds: 5,
+            credentials: vec![cred],
+            ..ProbeSettings::default()
+        };
+        let outcome = query_target(Ipv4Addr::LOCALHOST, None, &settings).await;
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(outcome.status, ProbeStatus::Success, "{}", outcome.detail);
+        let obs = outcome.unresolved.expect("loopback mTLS observation");
+        assert_eq!(obs.raw["authMode"], json!("mtls_pq"));
+        assert_eq!(obs.raw["trustMode"], json!("unpinned"));
     }
 }

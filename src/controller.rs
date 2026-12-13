@@ -169,6 +169,8 @@ struct ScannerReport {
     passive_status: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     internal_micro_otter: Option<InternalMicroOtterStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    micro_otter_client_cert: Option<otserver_otter::micro_otter::ManagedClientCertificateStatus>,
 }
 
 #[cfg(target_os = "linux")]
@@ -286,6 +288,7 @@ fn scanner_report() -> Result<ScannerReport, Error> {
             "self-report-v2",
             "self-report-config-v1",
             "micro-otter-v1",
+            "micro-otter-client-cert-v1",
             "internal-micro-otter-v1",
             "internal-micro-otter-lease-v1",
         ],
@@ -295,6 +298,7 @@ fn scanner_report() -> Result<ScannerReport, Error> {
         passive_dropped: None,
         passive_status: None,
         internal_micro_otter: None,
+        micro_otter_client_cert: None,
     })
 }
 
@@ -344,11 +348,21 @@ enum Poll {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct MicroOtterClientCertRequest {
+    request_id: String,
+    #[serde(default)]
+    action: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PollResponse {
     #[serde(flatten)]
     action: Poll,
     #[serde(flatten)]
     embedded: EmbeddedPolicyResponse,
+    #[serde(default)]
+    micro_otter_client_cert_request: Option<MicroOtterClientCertRequest>,
 }
 
 #[derive(Deserialize)]
@@ -508,6 +522,10 @@ struct State {
     pending_imports: Vec<PendingImport>,
     #[serde(default)]
     settings: Settings,
+    #[serde(default)]
+    micro_otter_client_cert_request_id: Option<String>,
+    #[serde(default)]
+    micro_otter_client_cert_error: Option<String>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -1631,10 +1649,20 @@ async fn decode<T: serde::de::DeserializeOwned>(
         .map_err(|_| Error::Invalid)
 }
 
+#[cfg(test)]
 fn mapped_config(
     assignment: &Assignment,
     api: &Api,
     scanner: &Scanner,
+) -> Result<ScannerConfig, Error> {
+    mapped_config_with_state_dir(assignment, api, scanner, None)
+}
+
+fn mapped_config_with_state_dir(
+    assignment: &Assignment,
+    api: &Api,
+    scanner: &Scanner,
+    state_dir: Option<&std::path::Path>,
 ) -> Result<ScannerConfig, Error> {
     if !valid_id(&assignment.id) || assignment.upload_path != "/api/asset-imports" {
         return Err(Error::Local(
@@ -1835,6 +1863,49 @@ fn mapped_config(
     config.opcua_username = secrets.opcua_username;
     config.opcua_password = secrets.opcua_password;
     config.micro_otter_credentials = secrets.micro_otter_credentials;
+    if let Some(state_dir) = state_dir
+        && config.micro_otter == Some(true)
+        && config.micro_otter_auth_mode == Some(otserver_otter::micro_otter::AuthMode::MtlsPq)
+    {
+        let has_mtls = config
+            .micro_otter_credentials
+            .as_ref()
+            .map(otserver_otter::micro_otter::Credentials::to_vec)
+            .unwrap_or_default()
+            .iter()
+            .any(|cred| {
+                otserver_otter::micro_otter::resolve_credential_mode(
+                    cred,
+                    config.micro_otter_auth_mode,
+                ) == Ok(otserver_otter::micro_otter::AuthMode::MtlsPq)
+            });
+        if !has_mtls {
+            otserver_otter::micro_otter::ensure_managed_client_cert(
+                state_dir,
+                &scanner.name,
+                false,
+            )
+            .map_err(|_| {
+                Error::Local("Could not initialize scanner-managed Micro-Otter client certificate.")
+            })?;
+            let managed_cred =
+                otserver_otter::micro_otter::load_managed_client_credential(state_dir).map_err(
+                    |_| {
+                        Error::Local(
+                            "Could not load scanner-managed Micro-Otter client certificate.",
+                        )
+                    },
+                )?;
+            let mut creds = config
+                .micro_otter_credentials
+                .take()
+                .map(|c| c.to_vec())
+                .unwrap_or_default();
+            creds.push(managed_cred);
+            config.micro_otter_credentials =
+                Some(otserver_otter::micro_otter::Credentials::Multiple(creds));
+        }
+    }
     let micro_otter_settings = otserver_otter::micro_otter::ProbeSettings {
         enabled: config.micro_otter.unwrap_or(false),
         port: config
@@ -2124,10 +2195,11 @@ async fn execute(
     }
     let path = store.result_path(id);
     if phase == Phase::Assigned {
-        let config = match mapped_config(
+        let config = match mapped_config_with_state_dir(
             &assignment,
             api,
             state.scanner.as_ref().ok_or(Error::Invalid)?,
+            Some(store.path()),
         ) {
             Ok(config) => config,
             Err(error) => {
@@ -2978,8 +3050,53 @@ async fn poll_once(
         if let Some(embedded) = &api.embedded {
             report.internal_micro_otter = Some(embedded.report());
         }
+        let mut client_cert_status =
+            otserver_otter::micro_otter::inspect_managed_client_cert(store.path());
+        if let Some(err) = state.micro_otter_client_cert_error.clone()
+            && client_cert_status.state != "ready"
+        {
+            client_cert_status = otserver_otter::micro_otter::ManagedClientCertificateStatus::error(
+                err,
+                state.micro_otter_client_cert_request_id.clone(),
+            );
+        } else {
+            client_cert_status.request_id = state.micro_otter_client_cert_request_id.clone();
+        }
+        report.micro_otter_client_cert = Some(client_cert_status);
         let poll: PollResponse = api.embedded_response(api.post("api/otter/v1/poll", json!(report)).await)?;
         api.refresh_embedded(poll.embedded);
+        let mut cert_updated = false;
+        if let Some(cert_req) = poll.micro_otter_client_cert_request
+            && !cert_req.request_id.trim().is_empty()
+            && cert_req.request_id.len() <= 128
+            && state.micro_otter_client_cert_request_id.as_deref()
+                != Some(cert_req.request_id.as_str())
+        {
+            let force_regenerate = cert_req.action == "regenerate";
+            let common_name = state
+                .scanner
+                .as_ref()
+                .map(|scanner| scanner.name.as_str())
+                .unwrap_or("otserver-otter");
+            match otserver_otter::micro_otter::ensure_managed_client_cert(
+                store.path(),
+                common_name,
+                force_regenerate,
+            ) {
+                Ok(_) => {
+                    state.micro_otter_client_cert_error = None;
+                }
+                Err(error) => {
+                    store.log.warn(&format!(
+                        "Could not generate Micro-Otter client certificates: {error}"
+                    ));
+                    state.micro_otter_client_cert_error = Some(error);
+                }
+            }
+            state.micro_otter_client_cert_request_id = Some(cert_req.request_id);
+            store.save(state)?;
+            cert_updated = true;
+        }
         match poll.action {
             Poll::Idle {
                 retry_after_seconds,
@@ -3008,7 +3125,11 @@ async fn poll_once(
                 }
                 passive.idle(api, store, policy).await?;
                 imports(api, store, state).await?;
-                Ok(retry_after_seconds.clamp(poll_seconds, 300))
+                Ok(if cert_updated {
+                    1
+                } else {
+                    retry_after_seconds.clamp(poll_seconds, 300)
+                })
             }
             Poll::Cancel { run_id } => {
                 passive.discard(&store.log, "disabled").await;

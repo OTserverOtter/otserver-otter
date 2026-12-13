@@ -34,6 +34,8 @@ iec61850-mms = { version = "0.2", default-features = false, features = ["std"] }
 iec61850-model = { version = "0.2", default-features = false, features = ["std"] }
 jsonschema = { version = "0.58.6", default-features = false }
 micro-otter = { path = "micro-otter", default-features = false, features = ["collect", "client", "server"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls-pki-types = "1"
 
 
 [target.'cfg(windows)'.dependencies]
@@ -67,7 +69,6 @@ async-opcua = { version = "0.19", features = ["server"] }
 iec61850-server = { version = "0.2", default-features = false, features = ["std", "full-server"] }
 micro-otter = { path = "micro-otter", default-features = false, features = ["server"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Security"] }

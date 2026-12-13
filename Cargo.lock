@@ -4085,6 +4085,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rfd",
+ "rustls-pki-types",
  "scraper",
  "semver",
  "serde",
