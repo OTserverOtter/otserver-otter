@@ -7,6 +7,13 @@
 !src/**
 !contracts/
 !contracts/**
+!micro-otter/
+micro-otter/*
+!micro-otter/Cargo.toml
+!micro-otter/src/
+!micro-otter/src/**
+!micro-otter/contracts/
+!micro-otter/contracts/**
 !lab/
 !lab/verify.py
 !lab/controller_verify.py
