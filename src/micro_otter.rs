@@ -20,7 +20,7 @@ use micro_otter::client::{
 use micro_otter::config::{AuthMode as AdvertisedAuthMode, DEFAULT_AUTH_USERNAME};
 use micro_otter::inventory::{
     CollectorState, InventoryDocument, InventorySection, NetworkInterface as MicroNetworkInterface,
-    OsFamily,
+    OsFamily, RootIdentification,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -354,12 +354,6 @@ pub fn validate_settings(settings: &ProbeSettings) -> Result<(), String> {
     }
 
     if settings.enabled {
-        if !settings.has_trust_config() {
-            return Err(
-                "Micro-Otter discovery requires fail-closed PQ-TLS trust: configure microOtterCaPem or microOtterPinnedFingerprints."
-                    .into(),
-            );
-        }
         match settings.auth_mode {
             Some(AuthMode::Password) => {
                 let has_password = settings.credentials.iter().any(|c| {
@@ -1154,31 +1148,31 @@ pub struct QueryOutcome {
 fn resolve_trust_for_target(
     target: Ipv4Addr,
     settings: &ProbeSettings,
-) -> Option<(&'static str, ClientTrustPolicy)> {
+) -> (&'static str, ClientTrustPolicy) {
     let ip_key = target.to_string();
     if let Some(pin) = settings
         .pinned_fingerprints
         .get(&ip_key)
         .or_else(|| settings.pinned_fingerprints.get("*"))
     {
-        return Some((
+        return (
             "pin",
             ClientTrustPolicy::PinnedFingerprint {
                 sha256_hex: pin.clone(),
             },
-        ));
+        );
     }
     if let Some(ca_pem) = settings
         .ca_pem
         .as_deref()
         .filter(|pem| !pem.trim().is_empty())
     {
-        return Some((
+        return (
             "ca",
             ClientTrustPolicy::CaBundlePem(ca_pem.as_bytes().to_vec()),
-        ));
+        );
     }
-    None
+    ("unpinned", ClientTrustPolicy::AcceptAnyMlDsa65)
 }
 
 fn resolve_auth_attempts(settings: &ProbeSettings) -> Result<Vec<(AuthMode, ClientAuth)>, String> {
@@ -1302,20 +1296,7 @@ pub async fn query_target(
     let connect_secs = timeout_secs.min(10);
     let timeout_label = format!("connect {connect_secs}s; request {timeout_secs}s");
 
-    let Some((trust_mode, trust_policy)) = resolve_trust_for_target(target, settings) else {
-        return QueryOutcome {
-            status: ProbeStatus::Failure,
-            endpoint: endpoint_label,
-            timeout: timeout_label,
-            stage: "trust",
-            detail: "No Micro-Otter CA bundle or pinned fingerprint is configured for this target."
-                .into(),
-            device: None,
-            unresolved: None,
-            primary_mac: known_mac.and_then(valid_unicast_mac),
-            warnings: Vec::new(),
-        };
-    };
+    let (trust_mode, trust_policy) = resolve_trust_for_target(target, settings);
 
     let mut attempts = match resolve_auth_attempts(settings) {
         Ok(attempts) => attempts,
@@ -1341,6 +1322,8 @@ pub async fn query_target(
     }
     let available_modes: Vec<_> = attempts.iter().map(|(mode, _)| *mode).collect();
     let mut required_mode = None;
+    let mut advertised_mode = None;
+    let mut discovered_root: Option<RootIdentification> = None;
     let mut verified_root = false;
     let mut last_failure: Option<(&'static str, String)> = None;
 
@@ -1364,14 +1347,27 @@ pub async fn query_target(
         let client = match MicroOtterClient::new(config) {
             Ok(client) => client,
             Err(error) => {
+                let (device, unresolved) = discovered_root
+                    .as_ref()
+                    .map(|root| {
+                        project_root_discovery(
+                            root,
+                            target,
+                            port,
+                            known_mac,
+                            trust_mode,
+                            advertised_mode,
+                        )
+                    })
+                    .unwrap_or((None, None));
                 return QueryOutcome {
                     status: ProbeStatus::Failure,
                     endpoint: endpoint_label,
                     timeout: timeout_label,
                     stage: "configure",
                     detail: sanitize_error_detail(&error.to_string()),
-                    device: None,
-                    unresolved: None,
+                    device,
+                    unresolved,
                     primary_mac: known_mac.and_then(valid_unicast_mac),
                     warnings: Vec::new(),
                 };
@@ -1379,12 +1375,8 @@ pub async fn query_target(
         };
 
         if !verified_root {
-            let advertised = match client.fetch_auth_requirement().await {
-                Ok(requirement) => requirement.map(|mode| match mode {
-                    AdvertisedAuthMode::None => AuthMode::None,
-                    AdvertisedAuthMode::Password => AuthMode::Password,
-                    AdvertisedAuthMode::MtlsPq => AuthMode::MtlsPq,
-                }),
+            let discovery = match client.fetch_root_discovery().await {
+                Ok(discovery) => discovery,
                 Err(error) if is_no_response_error(&error) => {
                     return QueryOutcome {
                         status: ProbeStatus::NoResponse,
@@ -1409,6 +1401,13 @@ pub async fn query_target(
                     continue;
                 }
             };
+            let advertised = discovery.auth_mode.map(|mode| match mode {
+                AdvertisedAuthMode::None => AuthMode::None,
+                AdvertisedAuthMode::Password => AuthMode::Password,
+                AdvertisedAuthMode::MtlsPq => AuthMode::MtlsPq,
+            });
+            discovered_root = Some(discovery.root);
+            advertised_mode = advertised;
             verified_root = true;
             required_mode = advertised.or(required_mode).or(legacy_mode);
             if let Some(advertised) = advertised
@@ -1520,36 +1519,21 @@ pub async fn query_target(
                         };
                     }
                     Err(error) => {
-                        return QueryOutcome {
-                            status: ProbeStatus::Failure,
-                            endpoint: endpoint_label,
-                            timeout: timeout_label,
-                            stage: "validate",
-                            detail: sanitize_error_detail(&error),
-                            device: None,
-                            unresolved: None,
-                            primary_mac: known_mac.and_then(valid_unicast_mac),
-                            warnings: Vec::new(),
-                        };
+                        last_failure = Some(("validate", sanitize_error_detail(&error)));
+                        break;
                     }
                 }
             }
             Ok(FetchOutcome::NotModified { .. }) => {
-                return QueryOutcome {
-                    status: ProbeStatus::Failure,
-                    endpoint: endpoint_label,
-                    timeout: timeout_label,
-                    stage: "http",
-                    detail: "Micro-Otter returned unexpected HTTP 304 Not Modified without If-None-Match."
+                last_failure = Some((
+                    "http",
+                    "Micro-Otter returned unexpected HTTP 304 Not Modified without If-None-Match."
                         .into(),
-                    device: None,
-                    unresolved: None,
-                    primary_mac: known_mac.and_then(valid_unicast_mac),
-                    warnings: Vec::new(),
-                };
+                ));
+                break;
             }
             Err(error) => {
-                if is_no_response_error(&error) {
+                if is_no_response_error(&error) && discovered_root.is_none() {
                     return QueryOutcome {
                         status: ProbeStatus::NoResponse,
                         endpoint: endpoint_label,
@@ -1575,16 +1559,166 @@ pub async fn query_target(
         "inventory",
         "Micro-Otter query did not complete.".to_owned(),
     ));
+    let (device, unresolved) = discovered_root
+        .as_ref()
+        .map(|root| {
+            project_root_discovery(
+                root,
+                target,
+                port,
+                known_mac,
+                trust_mode,
+                advertised_mode,
+            )
+        })
+        .unwrap_or((None, None));
     QueryOutcome {
         status: ProbeStatus::Failure,
         endpoint: endpoint_label,
         timeout: timeout_label,
         stage,
         detail,
-        device: None,
-        unresolved: None,
+        device,
+        unresolved,
         primary_mac: known_mac.and_then(valid_unicast_mac),
         warnings: Vec::new(),
+    }
+}
+
+/// Projects a validated `GET /` Micro-Otter root response into endpoint discovery evidence when
+/// full `/api/v1/all` inventory collection cannot complete (for example when authentication is
+/// required or rejected).
+fn project_root_discovery(
+    root: &RootIdentification,
+    target: Ipv4Addr,
+    port: u16,
+    known_mac: Option<&str>,
+    trust_mode: &str,
+    advertised_auth: Option<AuthMode>,
+) -> (Option<Device>, Option<Observation>) {
+    let observed_at = crate::now();
+    let target_ip = target.to_string();
+    let primary_mac = known_mac.and_then(valid_unicast_mac);
+    let version = clean_text(&root.agent.version);
+
+    let mut fields = BTreeMap::new();
+    fields.insert("protocols".into(), json!([Source::MicroOtter.label()]));
+    fields.insert("status".into(), json!("online"));
+    fields.insert("lastSeen".into(), json!(observed_at));
+    fields.insert("ipAddress".into(), json!(target_ip));
+    if let Some(mac) = &primary_mac {
+        fields.insert("macAddress".into(), json!(mac));
+        if let Some(vendor) =
+            oui_data::lookup(mac).map(|entry| entry.organization().to_owned())
+        {
+            insert_opt_field(&mut fields, "networkAdapterVendor", Some(&vendor));
+        }
+    }
+    let summary = match (version.as_deref(), advertised_auth) {
+        (Some(ver), Some(mode)) => {
+            format!("Micro-Otter agent v{ver} ({mode} authentication required)")
+        }
+        (Some(ver), None) => format!("Micro-Otter agent v{ver}"),
+        (None, Some(mode)) => format!("Micro-Otter agent ({mode} authentication required)"),
+        (None, None) => "Micro-Otter agent".to_owned(),
+    };
+    fields.insert("summary".into(), json!(summary));
+
+    let mut raw = Map::new();
+    raw.insert("observationId".into(), json!(Uuid::new_v4().to_string()));
+    if let Some(mac) = &primary_mac {
+        raw.insert(
+            "subject".into(),
+            json!({ "kind": "device", "macAddress": mac }),
+        );
+    } else {
+        raw.insert(
+            "subject".into(),
+            json!({ "kind": "endpoint", "ipAddress": target_ip }),
+        );
+    }
+    raw.insert(
+        "acquisition".into(),
+        json!({
+            "mechanism": "active-query",
+            "messageRole": "response",
+            "transportPeer": target,
+        }),
+    );
+    raw.insert(
+        "listeners".into(),
+        json!([{
+            "address": target,
+            "transport": "tcp",
+            "port": port,
+            "route": [],
+        }]),
+    );
+    raw.insert("endpoint".into(), json!(format!("https://{target}:{port}/")));
+    raw.insert("port".into(), json!(port));
+    raw.insert("trustMode".into(), json!(trust_mode));
+    if let Some(mode) = advertised_auth {
+        raw.insert("authMode".into(), json!(mode.as_str()));
+    }
+    raw.insert("authenticated".into(), json!(false));
+    raw.insert("inventoryCollected".into(), json!(false));
+    raw.insert(
+        "microOtterAgentId".into(),
+        json!(root.agent.id.to_string()),
+    );
+    if let Some(ver) = version {
+        raw.insert("microOtterAgentVersion".into(), json!(ver));
+    }
+    let endpoints: Vec<String> = root
+        .endpoints
+        .iter()
+        .filter_map(|ep| clean_text(ep))
+        .take(32)
+        .collect();
+    if !endpoints.is_empty() {
+        raw.insert("microOtterEndpoints".into(), json!(endpoints));
+    }
+
+    let observation = Observation {
+        source: Source::MicroOtter,
+        observed_at,
+        ip_address: Some(target_ip.clone()),
+        mac_address: primary_mac.clone(),
+        fields,
+        raw: Value::Object(raw),
+        warnings: Vec::new(),
+    };
+
+    let service_port = Port {
+        key: format!("tcp:{port}"),
+        source: Source::MicroOtter.label().into(),
+        interface_key: None,
+        port_id: Some(port.to_string()),
+        description: Some("Micro-Otter PQ-TLS inventory API".into()),
+        mac_address: None,
+        vlans: Vec::new(),
+        raw: json!({
+            "transport": "tcp",
+            "port": port,
+            "scheme": "https",
+            "path": "/",
+        }),
+    };
+
+    if let Some(mac_address) = primary_mac {
+        (
+            Some(Device {
+                mac_address: mac_address.clone(),
+                mac_addresses: vec![mac_address],
+                ip_addresses: vec![target_ip],
+                observations: vec![observation],
+                interfaces: Vec::new(),
+                ports: vec![service_port],
+            }),
+            None,
+        )
+    } else {
+        (None, Some(observation))
     }
 }
 
@@ -1932,8 +2066,8 @@ mod tests {
             enabled: true,
             ..ProbeSettings::default()
         };
-        // Missing trust config fails closed.
-        assert!(settings.validate().is_err());
+        // Missing CA/pin trust config is allowed and uses unpinned PQ-TLS ML-DSA-65 verification.
+        assert!(settings.validate().is_ok());
 
         // Invalid fingerprint rejected.
         settings
@@ -2076,6 +2210,26 @@ mod tests {
         let obs = outcome.unresolved.expect("none-mode loopback observation");
         assert_eq!(obs.raw["authMode"], json!("none"));
         assert_eq!(obs.raw["trustMode"], json!("pin"));
+
+        // Unpinned PQ-TLS discovery works without pre-configured CA PEM or fingerprint pins.
+        let unpinned_none_settings = ProbeSettings {
+            pinned_fingerprints: BTreeMap::new(),
+            ca_pem: None,
+            ..none_settings.clone()
+        };
+        let unpinned_outcome =
+            query_target(Ipv4Addr::LOCALHOST, None, &unpinned_none_settings).await;
+        assert_eq!(
+            unpinned_outcome.status,
+            ProbeStatus::Success,
+            "{}",
+            unpinned_outcome.detail
+        );
+        let unpinned_obs = unpinned_outcome
+            .unresolved
+            .expect("unpinned none-mode loopback observation");
+        assert_eq!(unpinned_obs.raw["authMode"], json!("none"));
+        assert_eq!(unpinned_obs.raw["trustMode"], json!("unpinned"));
         let strict_password = ProbeSettings {
             auth_mode: Some(AuthMode::Password),
             credentials: vec![Credential {
@@ -2117,7 +2271,69 @@ mod tests {
         let pw_fp = pw_server.cert_info().sha256_fingerprint.clone();
         let pw_handle = pw_server.start();
 
-        // Wrong password -> explicit HTTP 401 failure without leaking password.
+        // No password configured -> still retains discovered root endpoint evidence on device.
+        let unauth_pw_settings = ProbeSettings {
+            enabled: true,
+            port: pw_port,
+            timeout_seconds: 5,
+            ..ProbeSettings::default()
+        };
+        let unauth = query_target(
+            Ipv4Addr::LOCALHOST,
+            Some("00:11:22:33:44:55"),
+            &unauth_pw_settings,
+        )
+        .await;
+        assert_eq!(unauth.status, ProbeStatus::Failure);
+        assert_eq!(unauth.stage, "authenticate");
+        let discovered_dev = unauth
+            .device
+            .expect("discovered Micro-Otter root attached to known MAC device");
+        assert_eq!(discovered_dev.mac_address, "00:11:22:33:44:55");
+        assert_eq!(discovered_dev.ports.len(), 1);
+        assert_eq!(discovered_dev.ports[0].key, format!("tcp:{pw_port}"));
+        assert_eq!(discovered_dev.observations.len(), 1);
+        let root_obs = &discovered_dev.observations[0];
+        assert_eq!(root_obs.source, Source::MicroOtter);
+        assert_eq!(root_obs.fields["protocols"], json!(["micro-otter"]));
+        assert_eq!(root_obs.raw["authMode"], json!("password"));
+        assert_eq!(root_obs.raw["trustMode"], json!("unpinned"));
+        assert_eq!(root_obs.raw["authenticated"], json!(false));
+        assert_eq!(root_obs.raw["inventoryCollected"], json!(false));
+        assert!(root_obs.raw.get("microOtterAgentId").is_some());
+        assert!(root_obs.raw.get("microOtterInventory").is_none());
+        let mut scan = crate::contract::ScanExport {
+            format: "otserver-scan".into(),
+            schema_version: 2,
+            scanner: crate::contract::ScannerInfo {
+                name: "OTserver Otter".into(),
+                version: "0.4.0".into(),
+                npcap_version: None,
+            },
+            scan: crate::contract::ScanInfo {
+                id: "550e8400-e29b-41d4-a716-446655440000".into(),
+                started_at: "2026-12-13T15:00:00Z".into(),
+                finished_at: "2026-12-13T15:00:01Z".into(),
+                targets: vec!["127.0.0.1".into()],
+                interface: crate::contract::InterfaceRef {
+                    id: "eth0".into(),
+                    name: "eth0".into(),
+                    mac_address: Some("02:00:00:00:00:01".into()),
+                    addresses: vec!["127.0.0.1".into()],
+                    ip_route_policy: Some("operating-system".into()),
+                },
+                partial: true,
+            },
+            devices: vec![discovered_dev],
+            links: Vec::new(),
+            unresolved: Vec::new(),
+            warnings: Vec::new(),
+            errors: Vec::new(),
+        };
+        crate::contract::validate(&scan).unwrap();
+        scan.devices.clear();
+
+        // Wrong password -> explicit HTTP 401 failure without leaking password, retaining root discovery.
         let wrong_settings = ProbeSettings {
             enabled: true,
             port: pw_port,
@@ -2136,6 +2352,14 @@ mod tests {
         assert_eq!(failed.status, ProbeStatus::Failure);
         assert_eq!(failed.stage, "authenticate");
         assert!(!failed.detail.contains("wrong-password-12345"));
+        let failed_obs = failed
+            .unresolved
+            .expect("root discovery retained as unresolved when MAC unknown");
+        assert_eq!(failed_obs.source, Source::MicroOtter);
+        assert_eq!(failed_obs.raw["authenticated"], json!(false));
+        assert_eq!(failed_obs.raw["authMode"], json!("password"));
+        scan.unresolved.push(failed_obs);
+        crate::contract::validate(&scan).unwrap();
 
         // Correct password -> full Micro-Otter observation.
         let ok_settings = ProbeSettings {

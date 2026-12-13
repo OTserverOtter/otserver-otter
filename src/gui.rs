@@ -6,6 +6,10 @@ use eframe::egui;
 use micro_otter::config::DEFAULT_AUTH_USERNAME;
 use otserver_otter::contract::Device;
 use otserver_otter::internal_micro_otter::{self, DiskInitSummary, InternalMicroOtterStatus};
+use otserver_otter::micro_otter::{
+    AuthMode as MicroOtterAuthMode, Credential as MicroOtterCredential,
+    Credentials as MicroOtterCredentials, MAX_CREDENTIALS as MAX_MICRO_OTTER_CREDENTIALS,
+};
 use otserver_otter::profinet::{self, CaptureInterface};
 use otserver_otter::protocols::{OpcuaCredential, OpcuaCredentials};
 use otserver_otter::snmp::{Credentials as SnmpCredentials, Settings as SnmpSettings};
@@ -198,6 +202,58 @@ fn snmp_version_label(version: &str) -> &'static str {
     }
 }
 
+fn micro_otter_credential_label(credential: &MicroOtterCredential) -> String {
+    if credential.auth_mode == Some(MicroOtterAuthMode::MtlsPq)
+        || credential.client_cert_pem.is_some()
+        || credential.client_key_pem.is_some()
+    {
+        return "mTLS PQ".into();
+    }
+    match credential
+        .username
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        Some(username) => format!("User {username}"),
+        None if credential
+            .password
+            .as_deref()
+            .is_some_and(|value| !value.is_empty()) =>
+        {
+            format!("User {DEFAULT_AUTH_USERNAME}")
+        }
+        None => "None".into(),
+    }
+}
+
+fn micro_otter_credential_detail(credential: &MicroOtterCredential) -> String {
+    if credential.auth_mode == Some(MicroOtterAuthMode::MtlsPq)
+        || credential.client_cert_pem.is_some()
+        || credential.client_key_pem.is_some()
+    {
+        return if credential.client_cert_pem.is_some() && credential.client_key_pem.is_some() {
+            "Client certificate and key set".into()
+        } else {
+            "Client certificate or key missing".into()
+        };
+    }
+    let has_password = credential
+        .password
+        .as_deref()
+        .is_some_and(|value| !value.is_empty());
+    let has_username = credential
+        .username
+        .as_deref()
+        .is_some_and(|value| !value.is_empty());
+    if has_password {
+        "Password set".into()
+    } else if has_username {
+        "Password missing".into()
+    } else {
+        "No credentials".into()
+    }
+}
+
 fn opcua_credential_label(credential: &OpcuaCredential) -> String {
     match credential
         .username
@@ -290,6 +346,11 @@ pub struct GuiApp {
     selected_opcua: usize,
     opcua_username: String,
     opcua_password: String,
+    micro_otter_credentials: Vec<MicroOtterCredential>,
+    selected_micro_otter: usize,
+    micro_otter_username: String,
+    micro_otter_password: String,
+    micro_otter_port: String,
     arp_enabled: bool,
     profinet_enabled: bool,
     pn_epm_enabled: bool,
@@ -383,6 +444,11 @@ impl GuiApp {
             selected_opcua: 0,
             opcua_username: String::new(),
             opcua_password: String::new(),
+            micro_otter_credentials: vec![MicroOtterCredential::default()],
+            selected_micro_otter: 0,
+            micro_otter_username: String::new(),
+            micro_otter_password: String::new(),
+            micro_otter_port: String::new(),
             arp_enabled: true,
             profinet_enabled: true,
             pn_epm_enabled: true,
@@ -530,6 +596,20 @@ impl GuiApp {
         self.opcua_credentials = opcua;
         self.selected_opcua = 0;
         self.load_opcua_buffers();
+        let mut micro_otter_creds = config
+            .micro_otter_credentials
+            .map(|credentials| credentials.to_vec())
+            .unwrap_or_default();
+        if micro_otter_creds.is_empty() {
+            micro_otter_creds.push(MicroOtterCredential::default());
+        }
+        self.micro_otter_credentials = micro_otter_creds;
+        self.selected_micro_otter = 0;
+        self.micro_otter_port = config
+            .micro_otter_port
+            .map(|port| port.to_string())
+            .unwrap_or_default();
+        self.load_micro_otter_buffers();
         #[cfg(windows)]
         self.refresh_npcap();
     }
@@ -606,6 +686,68 @@ impl GuiApp {
             .collect()
     }
 
+    fn load_micro_otter_buffers(&mut self) {
+        let credential = self.micro_otter_credentials[self.selected_micro_otter].clone();
+        self.micro_otter_username = credential.username.unwrap_or_default();
+        self.micro_otter_password = credential.password.unwrap_or_default();
+    }
+
+    fn micro_otter_buffer_credential(&self) -> MicroOtterCredential {
+        let existing = &self.micro_otter_credentials[self.selected_micro_otter];
+        if existing.auth_mode == Some(MicroOtterAuthMode::MtlsPq)
+            || existing.client_cert_pem.is_some()
+            || existing.client_key_pem.is_some()
+        {
+            return existing.clone();
+        }
+        let username = nonempty_opt(&self.micro_otter_username);
+        let password = nonempty_opt(&self.micro_otter_password);
+        let auth_mode = if username.is_some() || password.is_some() {
+            Some(MicroOtterAuthMode::Password)
+        } else {
+            None
+        };
+        MicroOtterCredential {
+            auth_mode,
+            username,
+            password,
+            client_cert_pem: None,
+            client_key_pem: None,
+        }
+    }
+
+    fn micro_otter_all_credentials(&self) -> Vec<MicroOtterCredential> {
+        let mut credentials = self.micro_otter_credentials.clone();
+        credentials[self.selected_micro_otter] = self.micro_otter_buffer_credential();
+        credentials
+    }
+
+    fn micro_otter_credentials_config(&self) -> Option<MicroOtterCredentials> {
+        let mut credentials = self.micro_otter_all_credentials();
+        if credentials.len() == 1 && credentials[0] == MicroOtterCredential::default() {
+            return None;
+        }
+        if credentials.len() == 1 {
+            Some(MicroOtterCredentials::Single(credentials.remove(0)))
+        } else {
+            Some(MicroOtterCredentials::Multiple(credentials))
+        }
+    }
+
+    fn micro_otter_credential_row_labels(&self) -> Vec<String> {
+        self.micro_otter_all_credentials()
+            .iter()
+            .enumerate()
+            .map(|(index, credential)| {
+                format!(
+                    "{}. {}",
+                    index + 1,
+                    micro_otter_credential_label(credential)
+                )
+            })
+            .collect()
+    }
+
     fn snmp_credentials_config(&self) -> Option<SnmpCredentials> {
         let mut settings = self.snmp_all_settings();
         if settings.len() == 1 && settings[0] == SnmpSettings::default() {
@@ -661,6 +803,10 @@ impl GuiApp {
         config.opcua_credentials = self.opcua_credentials_config();
         config.opcua_username = None;
         config.opcua_password = None;
+        config.micro_otter_credentials = self.micro_otter_credentials_config();
+        config.micro_otter_port = nonempty_opt(&self.micro_otter_port)
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|&port| port > 0);
         config
     }
 
@@ -1971,6 +2117,102 @@ impl GuiApp {
                     }
                 });
 
+                if self.micro_otter || self.micro_otter_credentials_config().is_some() {
+                    ui.add_space(8.0);
+                    ui.group(|ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.heading("Micro-Otter Settings");
+                        ui.small(
+                            "Stored in otter.json. Used to query remote Micro-Otter agents over mandatory PQ-TLS 1.3. Credentials are tried top to bottom when an agent requires authentication.",
+                        );
+                        if text_row(
+                            ui,
+                            "Port:",
+                            egui::TextEdit::singleline(&mut self.micro_otter_port)
+                                .hint_text("7984"),
+                        ) {
+                            self.save_config();
+                        }
+                        let entries = self.micro_otter_all_credentials();
+                        let labels = self.micro_otter_credential_row_labels();
+                        egui::Grid::new("micro-otter-credentials")
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for (index, entry) in entries.iter().enumerate() {
+                                    let selected = index == self.selected_micro_otter;
+                                    if ui
+                                        .selectable_label(selected, &labels[index])
+                                        .clicked()
+                                        && !selected
+                                    {
+                                        self.micro_otter_credentials[self.selected_micro_otter] =
+                                            self.micro_otter_buffer_credential();
+                                        self.selected_micro_otter = index;
+                                        self.load_micro_otter_buffers();
+                                        self.save_config();
+                                    }
+                                    ui.label(micro_otter_credential_detail(entry));
+                                    if ui
+                                        .add_enabled(entries.len() > 1, egui::Button::new("Remove"))
+                                        .clicked()
+                                    {
+                                        self.micro_otter_credentials.remove(index);
+                                        self.selected_micro_otter = self
+                                            .selected_micro_otter
+                                            .min(self.micro_otter_credentials.len() - 1);
+                                        self.load_micro_otter_buffers();
+                                        self.save_config();
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                        ui.small("Select a row to edit it below.");
+                        if ui
+                            .add_enabled(
+                                entries.len() < MAX_MICRO_OTTER_CREDENTIALS,
+                                egui::Button::new("Add Credential"),
+                            )
+                            .clicked()
+                        {
+                            self.micro_otter_credentials[self.selected_micro_otter] =
+                                self.micro_otter_buffer_credential();
+                            self.micro_otter_credentials
+                                .push(MicroOtterCredential::default());
+                            self.selected_micro_otter = self.micro_otter_credentials.len() - 1;
+                            self.load_micro_otter_buffers();
+                            self.save_config();
+                        }
+                        let selected_is_mtls = {
+                            let current = &self.micro_otter_credentials[self.selected_micro_otter];
+                            current.auth_mode == Some(MicroOtterAuthMode::MtlsPq)
+                                || current.client_cert_pem.is_some()
+                                || current.client_key_pem.is_some()
+                        };
+                        if selected_is_mtls {
+                            ui.small(
+                                "This mTLS PQ credential is preserved from otter.json. Edit clientCertPem/clientKeyPem in otter.json to change it.",
+                            );
+                        } else {
+                            if text_row(
+                                ui,
+                                "Username:",
+                                egui::TextEdit::singleline(&mut self.micro_otter_username)
+                                    .hint_text(DEFAULT_AUTH_USERNAME),
+                            ) {
+                                self.save_config();
+                            }
+                            if text_row(
+                                ui,
+                                "Password:",
+                                egui::TextEdit::singleline(&mut self.micro_otter_password)
+                                    .password(true),
+                            ) {
+                                self.save_config();
+                            }
+                        }
+                    });
+                }
+
                 ui.add_space(8.0);
                 self.controller_controls(ui);
 
@@ -3250,6 +3492,52 @@ mod tests {
             app.micro_otter = !enabled;
             assert_eq!(app.to_config().micro_otter, (!enabled).then_some(true));
         }
+    }
+
+    #[test]
+    fn micro_otter_credentials_and_port_survive_gui_roundtrip() {
+        use super::{MicroOtterAuthMode, MicroOtterCredential, MicroOtterCredentials};
+        let mtls = MicroOtterCredential {
+            auth_mode: Some(MicroOtterAuthMode::MtlsPq),
+            client_cert_pem: Some("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----".into()),
+            client_key_pem: Some("-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----".into()),
+            ..MicroOtterCredential::default()
+        };
+        let config = ScannerConfig {
+            micro_otter: Some(true),
+            micro_otter_port: Some(8443),
+            micro_otter_credentials: Some(MicroOtterCredentials::Multiple(vec![
+                MicroOtterCredential {
+                    auth_mode: Some(MicroOtterAuthMode::Password),
+                    username: Some("otter".into()),
+                    password: Some("secret-123".into()),
+                    ..MicroOtterCredential::default()
+                },
+                mtls.clone(),
+            ])),
+            ..ScannerConfig::default()
+        };
+        let mut app = GuiApp::new(ScannerConfigs::Single(Box::new(config)));
+        assert_eq!(app.micro_otter_port, "8443");
+        assert_eq!(app.micro_otter_credentials.len(), 2);
+        assert_eq!(app.micro_otter_username, "otter");
+        assert_eq!(app.micro_otter_password, "secret-123");
+
+        let saved = app.to_config();
+        assert_eq!(saved.micro_otter_port, Some(8443));
+        let creds = saved.micro_otter_credentials.unwrap().to_vec();
+        assert_eq!(creds.len(), 2);
+        assert_eq!(creds[0].username.as_deref(), Some("otter"));
+        assert_eq!(creds[0].password.as_deref(), Some("secret-123"));
+        assert_eq!(creds[1], mtls);
+
+        app.selected_micro_otter = 1;
+        app.load_micro_otter_buffers();
+        let saved_after_select = app.to_config();
+        assert_eq!(
+            saved_after_select.micro_otter_credentials.unwrap().to_vec()[1],
+            mtls
+        );
     }
 
     #[test]

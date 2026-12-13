@@ -50,14 +50,8 @@ Optional diagnosis and port records that a device does not expose are informatio
 - **Self-report (`--self-report` / `selfReport`)**: Disabled by default. When enabled, Otter uses the
   embedded [OTserver Micro-Otter](https://github.com/OTserverOtter/OTserver-micro-otter) library to
   collect full local host inventory (`identity`, `hardware`, `os`, `network`, `software`, `security`)
-  and exports it as a `self-report` observation carrying the canonical Micro-Otter `inventory-v1`
-  document in `raw.microOtterInventory` (advertising both `self-report-v1` and `self-report-v2`).
 - **Remote Micro-Otter discovery (`--micro-otter` / `microOtter`)**: Disabled by default. Queries
-  Micro-Otter agents over mandatory Post-Quantum TLS 1.3 (`X25519MLKEM768` + `ML-DSA-65`) on TCP 7984
-  (`GET /api/v1/all`) using `none`, `password` (HTTP Basic), or `mtls_pq` authentication. Requires
-  fail-closed server trust configuration (`microOtterCaPem` or `microOtterPinnedFingerprints`).
-  Validates each response against `micro-otter/contracts/inventory-v1.schema.json` and exports a
-  `micro-otter` observation (advertising `micro-otter-v1`).
+  Micro-Otter agents
 
 ## Quick start
 

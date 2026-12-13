@@ -1104,10 +1104,13 @@ fn configuration_maps_profile_options_and_separate_credentials() {
     assert_eq!(options.micro_otter.timeout_seconds, 15);
     assert_eq!(options.micro_otter.credentials.len(), 1);
 
-    // Fail-closed: enabling microOtter without trust config is rejected.
-    let mut missing_trust = assignment(&api);
-    missing_trust.configuration["microOtter"] = json!(true);
-    assert!(mapped_config(&missing_trust, &api, &scanner()).is_err());
+    // Enabling microOtter without explicit CA/pin trust config is allowed (uses unpinned PQ-TLS).
+    let mut unpinned_trust = assignment(&api);
+    unpinned_trust.configuration["microOtter"] = json!(true);
+    let unpinned_config = mapped_config(&unpinned_trust, &api, &scanner()).unwrap();
+    let unpinned_options = resolve_scan(ScanArgs::default(), unpinned_config, None).unwrap();
+    assert!(unpinned_options.micro_otter.enabled);
+    assert!(!unpinned_options.micro_otter.has_trust_config());
 
     // Fail-closed: microOtterCredentials smuggled in configuration without credentials blob is ignored/rejected.
     let mut smuggled = assignment(&api);

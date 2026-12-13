@@ -310,8 +310,10 @@ Managed `selfReport: true` requires the `self-report-v1` capability; Otter also 
 `--micro-otter`, `microOtter`, and the GUI toggle are disabled by default; when enabled, Otter
 queries remote Micro-Otter agents over mandatory Post-Quantum TLS 1.3 (`X25519MLKEM768` +
 `ML-DSA-65`, `GET /api/v1/all`, default TCP 7984) with `none`, `password` (HTTP Basic), or
-`mtls_pq` authentication. Server trust is strictly fail-closed and requires `microOtterCaPem` or
-`microOtterPinnedFingerprints` (mapping IPv4 or `"*"` to 64-hex SHA-256 leaf fingerprints). Optional
+`mtls_pq` authentication. Optional `microOtterCaPem` or `microOtterPinnedFingerprints` (mapping
+IPv4 or `"*"` to 64-hex SHA-256 leaf fingerprints) tighten server trust to a CA bundle or leaf
+pin; when neither is configured for a target, Otter accepts any valid, in-window `ML-DSA-65`
+server certificate over mandatory PQ-TLS 1.3 (`trustMode: "unpinned"`). Optional
 `microOtterPort`, `microOtterAuthMode`, `microOtterTargets`, and `microOtterTimeoutSeconds` configure
 scope and transport; `microOtterCredentials` (encrypted in managed scans, never exported or logged)
 supplies `password` or `mtls_pq` credentials. Every response is validated against
