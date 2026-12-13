@@ -6,10 +6,10 @@ MANAGEMENT=$(CDPATH='' cd -- "${1:-$ROOT/..}" && pwd -P)
 REQUIRED_SUITES=(
   tests/int/{otter-client,otter-management,otter-security}.int.spec.ts
   tests/int/{otserver-otter,import-site-policy,otter-deletion,otter-releases}.int.spec.ts
+  tests/int/{micro-otter,micro-otter-freshness,micro-otter-validation}.int.spec.ts
+  tests/int/{otter-embedded-policy,otter-inventory-size}.int.spec.ts
+  tests/int/micro-otter-branch-coverage.int.spec.tsx
 )
-if [[ -f "$MANAGEMENT/tests/int/micro-otter.int.spec.ts" ]]; then
-  REQUIRED_SUITES+=(tests/int/micro-otter.int.spec.ts)
-fi
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 

@@ -246,6 +246,21 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02X}")).collect()
 }
 
+pub(crate) fn normalize_device_macs(device: &mut Device) {
+    let Some(mac) = normalize_mac(&device.mac_address) else {
+        return;
+    };
+    device.mac_address = mac.clone();
+    device.mac_addresses = device
+        .mac_addresses
+        .iter()
+        .filter_map(|value| normalize_mac(value))
+        .chain(std::iter::once(mac))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+}
+
 pub fn merge_devices(devices: Vec<Device>) -> Vec<Device> {
     let mut merged = BTreeMap::<String, Device>::new();
     let mut retained = Vec::new();
@@ -258,8 +273,7 @@ pub fn merge_devices(devices: Vec<Device>) -> Vec<Device> {
         };
         device.mac_address = mac.clone();
         let target = merged.entry(mac.clone()).or_insert_with(|| Device {
-            mac_address: mac.clone(),
-            mac_addresses: vec![mac],
+            mac_address: mac,
             ..Device::default()
         });
         target.mac_addresses.append(&mut device.mac_addresses);
@@ -269,13 +283,7 @@ pub fn merge_devices(devices: Vec<Device>) -> Vec<Device> {
         target.ports.append(&mut device.ports);
     }
     for device in merged.values_mut() {
-        device.mac_addresses = device
-            .mac_addresses
-            .iter()
-            .filter_map(|value| normalize_mac(value))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        normalize_device_macs(device);
         device.ip_addresses.sort();
         device.ip_addresses.dedup();
     }

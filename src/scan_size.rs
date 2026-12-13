@@ -1,4 +1,4 @@
-use crate::contract::ScanExport;
+use crate::contract::{Device, Observation, ScanExport, merge_devices, normalize_device_macs};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 use std::sync::LazyLock;
@@ -112,49 +112,118 @@ impl InventoryBudget {
     }
 }
 
-pub fn fit_export(scan: &mut ScanExport) -> Result<Option<String>, String> {
-    fit_export_with_limit(scan, LIMITS.scan_file_bytes)
+/// Apply the export budget to device fragments before merging their endpoint projections.
+pub fn merge_and_fit_export(scan: &mut ScanExport) -> Result<Option<String>, String> {
+    merge_and_fit_export_with_limit(scan, LIMITS.scan_file_bytes)
 }
 
-fn fit_export_with_limit(scan: &mut ScanExport, limit: usize) -> Result<Option<String>, String> {
-    let size = |scan: &ScanExport| compact_size(scan).map_err(|error| error.to_string());
-    let bytes = size(scan)?;
+fn has_inventory(observation: &Observation) -> bool {
+    observation.raw.get("microOtterInventory").is_some()
+}
+
+fn merged_export_size(
+    scan: &ScanExport,
+    unmerged_bytes: usize,
+) -> Result<usize, serde_json::Error> {
+    // Measure the endpoint savings without copying potentially hundreds of MiB of observations.
+    let projections: Vec<_> = scan
+        .devices
+        .iter()
+        .map(|device| Device {
+            mac_address: device.mac_address.clone(),
+            mac_addresses: device.mac_addresses.clone(),
+            ip_addresses: device.ip_addresses.clone(),
+            interfaces: device.interfaces.clone(),
+            ports: device.ports.clone(),
+            observations: Vec::new(),
+        })
+        .collect();
+    let projection_bytes = compact_size(&projections)?;
+    let merged_projection_bytes = compact_size(&merge_devices(projections))?;
+    // Joining two nonempty observation arrays adds one separator between their contents.
+    let mut observation_groups = std::collections::BTreeSet::new();
+    let extra_commas = scan
+        .devices
+        .iter()
+        .filter(|device| !device.observations.is_empty())
+        .filter(|device| {
+            crate::contract::normalize_mac(&device.mac_address).is_some()
+                && !observation_groups.insert(&device.mac_address)
+        })
+        .count();
+    Ok(unmerged_bytes - projection_bytes + merged_projection_bytes + extra_commas)
+}
+
+fn merge_and_fit_export_with_limit(
+    scan: &mut ScanExport,
+    limit: usize,
+) -> Result<Option<String>, String> {
+    // Account for canonical MACs before measuring; merging can then only reduce the size.
+    scan.devices.iter_mut().for_each(normalize_device_macs);
+    let mut unmerged_bytes = compact_size(scan).map_err(|error| error.to_string())?;
+    let mut bytes = unmerged_bytes;
+    if bytes > limit {
+        bytes = merged_export_size(scan, unmerged_bytes).map_err(|error| error.to_string())?;
+    }
     if bytes <= limit {
+        scan.devices = merge_devices(std::mem::take(&mut scan.devices));
         return Ok(None);
     }
 
-    // Reserve room for the omission warning even if it increases the export size.
-    let mut excess = bytes - limit + 256;
-    let mut omitted = 0;
-    let mut trim = |observations: &mut Vec<crate::contract::Observation>| -> Result<(), String> {
-        for index in (0..observations.len()).rev() {
-            if excess == 0 {
-                break;
-            }
-            if observations[index].raw.get("microOtterInventory").is_some() {
-                let observation = observations.remove(index);
-                let removed = compact_size(&observation).map_err(|error| error.to_string())?;
-                excess = excess.saturating_sub(removed);
-                omitted += 1;
-            }
-        }
-        Ok(())
-    };
-    trim(&mut scan.unresolved)?;
-    for device in scan.devices.iter_mut().rev() {
-        trim(&mut device.observations)?;
-    }
-    if omitted != 0 {
-        scan.devices
-            .retain(|device| !device.observations.is_empty());
-        scan.scan.partial = true;
-        let warning = format!(
+    let warning = |omitted| {
+        format!(
             "{omitted} host inventory observation(s) omitted to fit the {limit}-byte scan export limit."
-        );
-        scan.warnings.push(warning.clone());
-        if size(scan)? <= limit {
-            return Ok(Some(warning));
+        )
+    };
+    let mut partial_scan = scan.scan.clone();
+    partial_scan.partial = true;
+    let partial_bytes = compact_size(&partial_scan).map_err(|error| error.to_string())?
+        - compact_size(&scan.scan).map_err(|error| error.to_string())?;
+    let warning_bytes = |omitted| {
+        // The warning is ASCII with no escaped characters.
+        warning(omitted).len() + 2 + usize::from(!scan.warnings.is_empty()) + partial_bytes
+    };
+    let mut omitted = 0;
+    for index in (0..scan.unresolved.len()).rev() {
+        if omitted != 0 && bytes + warning_bytes(omitted) <= limit {
+            break;
         }
+        if has_inventory(&scan.unresolved[index]) {
+            let removed = compact_size(&scan.unresolved[index])
+                .map_err(|error| error.to_string())?
+                + usize::from(scan.unresolved.len() > 1);
+            scan.unresolved.remove(index);
+            unmerged_bytes -= removed;
+            bytes -= removed;
+            omitted += 1;
+        }
+    }
+    for index in (0..scan.devices.len()).rev() {
+        if omitted != 0 && bytes + warning_bytes(omitted) <= limit {
+            break;
+        }
+        // An inventory fragment contributes its observation and endpoints together.
+        if matches!(scan.devices[index].observations.as_slice(), [obs] if has_inventory(obs)) {
+            let removed = compact_size(&scan.devices[index]).map_err(|error| error.to_string())?
+                + usize::from(scan.devices.len() > 1);
+            scan.devices.remove(index);
+            unmerged_bytes -= removed;
+            omitted += 1;
+            // Shared endpoints can remain in the merge, so the full fragment is an upper bound
+            // on bytes saved. Recount only when that saving could bring the export under budget.
+            bytes = bytes.saturating_sub(removed);
+            if bytes + warning_bytes(omitted) <= limit {
+                bytes =
+                    merged_export_size(scan, unmerged_bytes).map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    if omitted != 0 && bytes + warning_bytes(omitted) <= limit {
+        scan.devices = merge_devices(std::mem::take(&mut scan.devices));
+        scan.scan.partial = true;
+        let warning = warning(omitted);
+        scan.warnings.push(warning.clone());
+        return Ok(Some(warning));
     }
     Err(format!(
         "Scan evidence exceeds the {limit}-byte export limit without host inventories. Split the target range."

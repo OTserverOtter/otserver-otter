@@ -65,7 +65,133 @@ fn storage_budget_accounts_for_bson_array_keys_and_nesting() {
 
 #[test]
 fn oversized_export_keeps_other_evidence_and_reports_omitted_inventory() {
-    let mut scan: ScanExport = serde_json::from_value(json!({
+    let mut scan = scan_with_evidence(
+        json!([{
+            "macAddress": "02:00:00:00:00:01",
+            "observations": [{"source": "arp", "observedAt": "2026-12-01T10:00:01Z"}]
+        }]),
+        json!([{
+            "source": "micro-otter",
+            "observedAt": "2026-12-01T10:00:01Z",
+            "raw": {"microOtterInventory": {"custom": "x".repeat(4096)}}
+        }]),
+    );
+    let warning = merge_and_fit_export_with_limit(&mut scan, 1024)
+        .unwrap()
+        .unwrap();
+    assert!(scan.scan.partial);
+    assert!(warning.contains("1 host inventory observation"));
+    assert!(scan.unresolved.is_empty());
+    assert_eq!(scan.devices[0].observations.len(), 1);
+    assert!(compact_size(&scan).unwrap() <= 1024);
+}
+
+#[test]
+fn omitting_a_host_inventory_discards_only_its_endpoint_projection() {
+    let scan = scan_with_evidence(
+        json!([
+            {
+                "macAddress": "02:00:00:00:00:01",
+                "macAddresses": ["02:00:00:00:00:01", "02:00:00:00:00:02"],
+                "ipAddresses": ["192.0.2.1", "192.0.2.2"],
+                "interfaces": [{
+                    "key": "snmp:2", "source": "snmp", "macAddress": "02:00:00:00:00:02",
+                    "ipAddresses": ["192.0.2.2"]
+                }],
+                "ports": [{"key": "udp:161", "source": "snmp"}],
+                "observations": [{
+                    "source": "snmp", "observedAt": "2026-12-01T10:00:01Z"
+                }]
+            },
+            {
+                "macAddress": "02:00:00:00:00:01",
+                "macAddresses": ["02:00:00:00:00:01", "02:00:00:00:00:02", "02:00:00:00:00:03"],
+                "ipAddresses": ["192.0.2.1", "192.0.2.2", "192.0.2.3"],
+                "interfaces": [{
+                    "key": "micro-otter:3", "source": "micro-otter",
+                    "macAddress": "02:00:00:00:00:03", "ipAddresses": ["192.0.2.3"]
+                }],
+                "ports": [{"key": "tcp:7984", "source": "micro-otter"}],
+                "observations": [{
+                    "source": "micro-otter", "observedAt": "2026-12-01T10:00:01Z",
+                    "raw": {"microOtterInventory": {"custom": "x".repeat(4096)}}
+                }]
+            }
+        ]),
+        json!([]),
+    );
+
+    let mut full = scan.clone();
+    assert_eq!(merge_and_fit_export(&mut full).unwrap(), None);
+    assert_eq!(full.devices.len(), 1);
+    assert_eq!(full.devices[0].observations.len(), 2);
+    assert_eq!(full.devices[0].interfaces.len(), 2);
+    assert_eq!(full.devices[0].ports.len(), 2);
+    assert_eq!(full.devices[0].mac_addresses.len(), 3);
+    assert_eq!(full.devices[0].ip_addresses.len(), 3);
+
+    let merged_bytes = compact_size(&full).unwrap();
+    assert!(compact_size(&scan).unwrap() > merged_bytes);
+    let mut exact_fit = scan.clone();
+    assert_eq!(
+        merge_and_fit_export_with_limit(&mut exact_fit, merged_bytes).unwrap(),
+        None
+    );
+    assert_eq!(compact_size(&exact_fit).unwrap(), merged_bytes);
+    assert!(!exact_fit.scan.partial);
+
+    let mut two_inventories = scan.clone();
+    let mut extra = scan.devices[1].clone();
+    extra.mac_address = "02:00:00:00:00:04".into();
+    extra.ip_addresses = (1..=200).map(|host| format!("198.51.100.{host}")).collect();
+    extra.observations[0].raw = json!({"microOtterInventory": {}});
+    two_inventories.devices.push(extra);
+    let mut expected = full;
+    expected.scan.partial = true;
+    expected.warnings.push(
+        "1 host inventory observation(s) omitted to fit the 0000-byte scan export limit.".into(),
+    );
+    let one_omission_limit = compact_size(&expected).unwrap();
+    assert_eq!(one_omission_limit.to_string().len(), 4);
+
+    let mut tight = two_inventories.clone();
+    let warning = merge_and_fit_export_with_limit(&mut tight, one_omission_limit)
+        .unwrap()
+        .unwrap();
+    assert!(warning.contains("1 host inventory observation"));
+    assert_eq!(tight.devices.len(), 1);
+    assert_eq!(tight.devices[0].observations.len(), 2);
+    assert_eq!(compact_size(&tight).unwrap(), one_omission_limit);
+    let warning = merge_and_fit_export_with_limit(&mut two_inventories, one_omission_limit - 1)
+        .unwrap()
+        .unwrap();
+    assert!(warning.contains("2 host inventory observation"));
+    assert!(compact_size(&two_inventories).unwrap() < one_omission_limit);
+
+    let mut partial = scan;
+    let warning = merge_and_fit_export_with_limit(&mut partial, 2048)
+        .unwrap()
+        .unwrap();
+    assert!(warning.contains("1 host inventory observation"));
+    assert!(partial.scan.partial);
+    assert!(compact_size(&partial).unwrap() <= 2048);
+    assert_eq!(partial.devices.len(), 1);
+    let device = &partial.devices[0];
+    assert_eq!(
+        device.mac_addresses,
+        ["02:00:00:00:00:01", "02:00:00:00:00:02"]
+    );
+    assert_eq!(device.ip_addresses, ["192.0.2.1", "192.0.2.2"]);
+    assert_eq!(device.observations.len(), 1);
+    assert_eq!(device.observations[0].source, crate::contract::Source::Snmp);
+    assert_eq!(device.interfaces.len(), 1);
+    assert_eq!(device.interfaces[0].key, "snmp:2");
+    assert_eq!(device.ports.len(), 1);
+    assert_eq!(device.ports[0].key, "udp:161");
+}
+
+fn scan_with_evidence(devices: serde_json::Value, unresolved: serde_json::Value) -> ScanExport {
+    serde_json::from_value(json!({
         "format": "otserver-scan",
         "schemaVersion": 2,
         "scanner": {"name": "Otter", "version": "test"},
@@ -76,24 +202,11 @@ fn oversized_export_keeps_other_evidence_and_reports_omitted_inventory() {
             "targets": ["192.0.2.0/24"],
             "interface": {"id": "test", "name": "test"}
         },
-        "devices": [{
-            "macAddress": "02:00:00:00:00:01",
-            "observations": [{"source": "arp", "observedAt": "2026-12-01T10:00:00Z"}]
-        }],
+        "devices": devices,
         "links": [],
-        "unresolved": [{
-            "source": "micro-otter",
-            "observedAt": "2026-12-01T10:00:00Z",
-            "raw": {"microOtterInventory": {"custom": "x".repeat(4096)}}
-        }],
+        "unresolved": unresolved,
         "warnings": [],
         "errors": []
     }))
-    .unwrap();
-    let warning = fit_export_with_limit(&mut scan, 1024).unwrap().unwrap();
-    assert!(scan.scan.partial);
-    assert!(warning.contains("1 host inventory observation"));
-    assert!(scan.unresolved.is_empty());
-    assert_eq!(scan.devices[0].observations.len(), 1);
-    assert!(compact_size(&scan).unwrap() <= 1024);
+    .unwrap()
 }

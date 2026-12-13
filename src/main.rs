@@ -1944,9 +1944,6 @@ async fn scan_with_cdp_capture(
         warnings.extend(report.warnings);
     }
 
-    let devices = merge_devices(devices);
-    logger.devices(configuration, &devices);
-
     let mut scan = ScanExport {
         format: "otserver-scan".into(),
         schema_version: 2,
@@ -1969,10 +1966,11 @@ async fn scan_with_cdp_capture(
         warnings,
         errors,
     };
-    if let Some(warning) = otserver_otter::scan_size::fit_export(&mut scan)? {
+    if let Some(warning) = otserver_otter::scan_size::merge_and_fit_export(&mut scan)? {
         logger.diagnostic("micro-otter", "PARTIAL", "inventory-size-limit");
         logger.log(warning);
     }
+    logger.devices(configuration, &scan.devices);
     let partial = scan.scan.partial;
     let device_count = scan.devices.len();
     validate(&scan)?;
