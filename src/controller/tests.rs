@@ -3066,13 +3066,19 @@ async fn embedded_policy_refresh_and_upload_errors_are_handled_safely() {
         Some(true)
     );
 
-    // Api::upload maps InvalidData (directory) vs NotFound (missing file)
-    let dir_err = match api.upload("run-1", &store.path, false).await {
-        Ok(_) => panic!("expected upload of directory to fail"),
+    // Api::upload maps InvalidData (oversized file) vs NotFound (missing file)
+    let oversized = store.path.join("oversized.json");
+    let file = std::fs::File::create(&oversized).unwrap();
+    file.set_len(otserver_otter::scan_size::LIMITS.scan_file_bytes as u64 + 1)
+        .unwrap();
+    drop(file);
+    let oversized_err = match api.upload("run-1", &oversized, false).await {
+        Ok(_) => panic!("expected upload of oversized file to fail"),
         Err(err) => err,
     };
+    let _ = std::fs::remove_file(&oversized);
     assert!(
-        matches!(dir_err, Error::Local(msg) if msg.contains("upload limit or is not a regular file"))
+        matches!(oversized_err, Error::Local(msg) if msg.contains("upload limit or is not a regular file"))
     );
     let missing_err = match api
         .upload("run-1", &store.path.join("does-not-exist.json"), false)

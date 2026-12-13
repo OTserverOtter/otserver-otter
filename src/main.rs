@@ -6958,12 +6958,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scan_upload_part_rejects_directories_and_write_atomic_cleans_up_on_error() {
+    async fn scan_upload_part_rejects_oversized_files_and_write_atomic_cleans_up_on_error() {
         let dir = std::env::temp_dir().join(format!("otter-upload-part-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let err = scan_upload_part(&dir).await.unwrap_err();
+        let oversized = dir.join("oversized.json");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(otserver_otter::scan_size::LIMITS.scan_file_bytes as u64 + 1)
+            .unwrap();
+        drop(file);
+        let err = scan_upload_part(&oversized).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_file(&oversized);
+
+        // Directories are also rejected (InvalidData on Unix, PermissionDenied on Windows)
+        let dir_err = scan_upload_part(&dir).await.unwrap_err();
+        assert!(matches!(
+            dir_err.kind(),
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::PermissionDenied
+        ));
 
         let write_err = write_atomic_with(&dir.join("out.json"), |_file| {
             Err(std::io::Error::other("simulated write failure"))
