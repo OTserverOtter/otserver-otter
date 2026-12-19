@@ -1277,6 +1277,9 @@ fn resolve_auth_attempts(settings: &ProbeSettings) -> Result<Vec<(AuthMode, Clie
                         }
                     }
                 }
+                if !attempts.iter().any(|(mode, _)| *mode == AuthMode::None) {
+                    attempts.push((AuthMode::None, ClientAuth::None));
+                }
             }
         }
     }
@@ -2483,6 +2486,23 @@ mod tests {
         let obs = outcome.unresolved.expect("none-mode loopback observation");
         assert_eq!(obs.raw["authMode"], json!("none"));
         assert_eq!(obs.raw["trustMode"], json!("pin"));
+
+        let auto_with_full_credential_list = ProbeSettings {
+            auth_mode: None,
+            credentials: vec![
+                Credential {
+                    auth_mode: Some(AuthMode::Password),
+                    password: Some("unused-password".into()),
+                    ..Credential::default()
+                };
+                MAX_CREDENTIALS
+            ],
+            ..none_settings.clone()
+        };
+        let outcome =
+            query_target(Ipv4Addr::LOCALHOST, None, &auto_with_full_credential_list).await;
+        assert_eq!(outcome.status, ProbeStatus::Success, "{}", outcome.detail);
+        assert_eq!(outcome.unresolved.unwrap().raw["authMode"], json!("none"));
 
         // Unpinned PQ-TLS discovery works without pre-configured CA PEM or fingerprint pins.
         let unpinned_none_settings = ProbeSettings {

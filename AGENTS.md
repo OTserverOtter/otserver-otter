@@ -316,8 +316,10 @@ pin; when neither is configured for a target, Otter accepts any valid, in-window
 server certificate over mandatory PQ-TLS 1.3 (`trustMode: "unpinned"`). Optional
 `microOtterPort`, `microOtterAuthMode`, `microOtterTargets`, and `microOtterTimeoutSeconds` configure
 scope and transport; `microOtterCredentials` (encrypted in managed scans, never exported or logged)
-supplies `password` or `mtls_pq` credentials. Every response is validated against
-`micro-otter/contracts/inventory-v1.schema.json`, recursively sanitized for secret-like keys, and
+supplies `password` or `mtls_pq` credentials. Auto mode uses the agent's advertised mode to select
+matching credentials or query without credentials, even when the credential list is full.
+Every response is validated against `micro-otter/contracts/inventory-v1.schema.json`, recursively
+sanitized for secret-like keys, and
 exported as a `micro-otter` observation without `raw.serialClaim`. Managed Micro-Otter options
 require the `micro-otter-v1` capability; management omits `microOtter: false`.
 Host inventories have an 8 MiB compact JSON limit and share the 500 MiB scan export budget
