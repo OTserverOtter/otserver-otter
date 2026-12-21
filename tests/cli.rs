@@ -156,6 +156,178 @@ fn scan_with_all_probes_disabled_writes_a_valid_export_without_using_local_confi
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+#[cfg(target_os = "linux")]
+const MELSEC_ONLY_CONFIG: &[u8] = br#"{
+  "targets":["127.0.0.1"],"interface":"lo","sourceMac":"00:11:22:33:44:55",
+  "noArp":true,"noProfinet":true,"noSnmp":true,"noLldp":true,"noCdp":true,
+  "noS7":true,"noEnip":true,"noBacnet":true,"noFins":true,"noFox":true,
+  "noDnp3":true,"noIec61850":true,"noModbusTcp":true,"noNetbios":true,
+  "noSmb":true,"noRpc":true,"noHttp":true,"noOpcua":true,"noAds":true
+}"#;
+
+#[cfg(target_os = "linux")]
+fn melsec_udp_responder(listener: std::net::UdpSocket) -> std::thread::JoinHandle<()> {
+    listener
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    std::thread::spawn(move || {
+        let mut request = [0; 64];
+        let (size, peer) = listener.recv_from(&mut request).unwrap();
+        assert_eq!(size, 15);
+        assert_eq!(&request[..9], &[0x50, 0, 0, 0xff, 0xff, 3, 0, 6, 0]);
+        assert_eq!(&request[11..15], &[1, 1, 0, 0]);
+        let mut response = vec![0xd0, 0, 0, 0xff, 0xff, 3, 0, 20, 0, 0, 0];
+        response.extend_from_slice(b"Q02UCPU         ");
+        response.extend_from_slice(&0x0263u16.to_le_bytes());
+        listener.send_to(&response, peer).unwrap();
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scan_queries_an_explicit_melsec_listener_and_exports_unresolved_identity() {
+    let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("udp://{}", listener.local_addr().unwrap());
+    let remaining_requests = listener.try_clone().unwrap();
+    let responder = melsec_udp_responder(listener);
+    let directory = temporary_directory("melsec-scan");
+    let executable = isolated_binary(&directory, MELSEC_ONLY_CONFIG);
+    let output_path = directory.join("melsec.json");
+    let output = Command::new(&executable)
+        .args(["scan", "--ack-authorized", "--melsec-endpoint", &endpoint])
+        .arg("--output")
+        .arg(&output_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    responder.join().unwrap();
+
+    let export: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&output_path).unwrap()).unwrap();
+    assert!(export["devices"].as_array().unwrap().is_empty());
+    let observations = export["unresolved"].as_array().unwrap();
+    assert_eq!(observations.len(), 1);
+    let observation = &observations[0];
+    assert_eq!(observation["source"], "melsec");
+    assert_eq!(observation["raw"]["vendor"], "Mitsubishi Electric");
+    assert_eq!(observation["raw"]["modelName"], "Q02UCPU");
+    assert_eq!(observation["raw"]["modelCode"], "0263");
+    assert_eq!(observation["raw"]["family"], "MELSEC-Q");
+    assert_eq!(observation["raw"]["modelScope"], "destination-module");
+    assert!(observation["fields"].get("model").is_none());
+    assert_eq!(
+        observation["raw"]["acquisition"]["mechanism"],
+        "active-query"
+    );
+    assert_eq!(observation["raw"]["listeners"][0]["transport"], "udp");
+    assert!(observation.get("macAddress").is_none());
+    assert!(observation["fields"].get("serialNumber").is_none());
+
+    let disabled = Command::new(executable)
+        .args([
+            "scan",
+            "--ack-authorized",
+            "--disable-melsec",
+            "--melsec-endpoint",
+            &endpoint,
+        ])
+        .arg("--output")
+        .arg(&output_path)
+        .output()
+        .unwrap();
+    assert!(
+        disabled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&disabled.stderr)
+    );
+    remaining_requests.set_nonblocking(true).unwrap();
+    assert_eq!(
+        remaining_requests
+            .recv_from(&mut [0; 1])
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn default_melsec_probes_multiple_targets_and_keeps_each_valid_listener() {
+    use std::net::UdpSocket;
+
+    let expected_listeners = [
+        ("127.0.0.73", 5000),
+        ("127.0.0.73", 5001),
+        ("127.0.0.74", 1026),
+    ];
+    let responders =
+        expected_listeners.map(|endpoint| melsec_udp_responder(UdpSocket::bind(endpoint).unwrap()));
+    let unrelated = UdpSocket::bind("127.0.0.73:5002").unwrap();
+    unrelated
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let unrelated_responder = std::thread::spawn(move || {
+        let (_, peer) = unrelated.recv_from(&mut [0; 64]).unwrap();
+        unrelated.send_to(b"Unrelated UDP response", peer).unwrap();
+    });
+    let out_of_scope = UdpSocket::bind("127.0.0.75:5000").unwrap();
+    let directed_broadcast = UdpSocket::bind("127.0.0.79:5000").unwrap();
+    let directory = temporary_directory("melsec-sweep");
+    let executable = isolated_binary(&directory, MELSEC_ONLY_CONFIG);
+    let output_path = directory.join("melsec.json");
+    let output = Command::new(executable)
+        .args([
+            "scan",
+            "--ack-authorized",
+            "--target",
+            "127.0.0.73",
+            "--target",
+            "127.0.0.74",
+            "--target",
+            "127.0.0.76/30",
+            "--target",
+            "127.0.0.79",
+            "--output",
+        ])
+        .arg(&output_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let export: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&output_path).unwrap()).unwrap();
+    let observations = export["unresolved"].as_array().unwrap();
+    assert_eq!(observations.len(), expected_listeners.len());
+    for (address, port) in expected_listeners {
+        assert!(observations.iter().any(|observation| {
+            observation["source"] == "melsec"
+                && observation["ipAddress"] == address
+                && observation["raw"]["listeners"][0]["port"] == port
+                && observation["raw"]["modelName"] == "Q02UCPU"
+        }));
+    }
+    for responder in responders {
+        responder.join().unwrap();
+    }
+    unrelated_responder.join().unwrap();
+    for listener in [out_of_scope, directed_broadcast] {
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.recv_from(&mut [0; 1]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[test]
 fn scan_failure_takes_precedence_over_a_successful_batch_configuration() {
     let directory = temporary_directory("batch-config-error");

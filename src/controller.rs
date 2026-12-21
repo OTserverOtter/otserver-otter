@@ -288,6 +288,8 @@ fn scanner_report() -> Result<ScannerReport, Error> {
             "self-report-v2",
             "self-report-config-v1",
             "micro-otter-v1",
+            "melsec-v1",
+            "melsec-sweep-v1",
             "micro-otter-client-cert-v1",
             "internal-micro-otter-v1",
             "internal-micro-otter-lease-v1",
@@ -1696,6 +1698,9 @@ fn mapped_config_with_state_dir(
         "noDnp3",
         "noIec61850",
         "noModbusTcp",
+        "melsecEndpoints",
+        "melsec",
+        "noMelsec",
         "noNetbios",
         "noSmb",
         "noRpc",
@@ -1753,6 +1758,9 @@ fn mapped_config_with_state_dir(
         for key in ["passiveEnabled", "passiveIdle", "reportMinutes"] {
             configuration.remove(key);
         }
+        configuration
+            .entry("melsec")
+            .or_insert_with(|| Value::Bool(false));
     }
     let mut config: ScannerConfig =
         serde_json::from_value(scan_configuration).map_err(|_| Error::Local("Managed scan configuration has invalid option types. Targets and AMS NetIDs must be text, protocol toggles booleans, and ports integers."))?;

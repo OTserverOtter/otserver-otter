@@ -6,8 +6,13 @@ import os
 import subprocess
 import socket
 import threading
+import time
 import uuid
 from pathlib import Path
+from unittest.mock import patch
+
+import verify_cdp
+import verify_micro_otter
 
 SCANNER = "/usr/local/bin/otserver-otter"
 SCANNER_CONFIG = Path("/usr/local/bin/otter.json")
@@ -26,9 +31,19 @@ DEVICES = {
     "smb1": "02:00:00:00:00:19",
     "beckhoff_ads": "02:00:00:00:00:21",
     "modbus": "02:00:00:00:00:22",
+    "melsec_iq_r": "02:00:00:00:00:23",
+    "melsec_q": "02:00:00:00:00:24",
+    "sig200": "02:00:00:00:00:26",
     "lldp": "02:00:00:00:00:FE",
+    "cdp": verify_cdp.PASSIVE_MAC,
 }
-TARGETS = [f"172.30.0.{number}" for number in range(10, 20)] + ["172.30.0.21", "172.30.0.22"]
+SIG200_IP = "172.30.0.26"
+TARGETS = [f"172.30.0.{number}" for number in (*range(10, 20), *range(21, 25))] + [SIG200_IP]
+# Mitsubishi SLMP Reference Manual SH-080956ENG, §5.6 Read Type Name.
+MELSEC_DEVICES = {
+    "melsec_iq_r": ("172.30.0.23", 5000, "R08CPU", "4801"),
+    "melsec_q": ("172.30.0.24", 5001, "Q02UCPU", "0263"),
+}
 
 
 def run(*arguments: str, expected_status: int = 0) -> None:
@@ -75,11 +90,101 @@ def observation(device: dict, source: str) -> dict:
     return next(value for value in device["observations"] if value["source"] == source)
 
 
+def verify_melsec_reference() -> None:
+    from pymcprotocol import Type3E, Type4E
+
+    for service, (ip, port, model, code) in MELSEC_DEVICES.items():
+        # Compose waits for the process; wait separately for its TCP listener.
+        for attempt in range(20):
+            try:
+                with socket.create_connection((ip, port), timeout=1):
+                    break
+            except OSError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.5)
+
+        modes = [(Type3E, "binary")]
+        if service == "melsec_q":
+            modes += [(Type3E, "ascii"), (Type4E, "binary"), (Type4E, "ascii")]
+        for frame, encoding in modes:
+            client = frame()
+            client.setaccessopt(commtype=encoding, timer_sec=1)
+            client.connect(ip, port)
+            receive = client._recv
+            replies = []
+
+            def capture_reply() -> bytes:
+                reply = receive()
+                replies.append(reply)
+                return reply
+
+            try:
+                # Observe the stock client's reply to check the manual's wire representation too.
+                with patch.object(client, "_recv", side_effect=capture_reply):
+                    name, model_code = client.read_cputype()
+                assert (name, model_code.upper()) == (model, code), (service, name, model_code)
+                wire_code = (
+                    int(code, 16).to_bytes(2, "little")
+                    if encoding == "binary" else code.encode("ascii")
+                )
+                reply, = replies
+                assert reply[client._get_answerdata_index():] == model.encode("ascii").ljust(16) + wire_code
+            finally:
+                client.close()
+    print("MELSEC reference client passed (Read Type Name over TCP, 3E/4E binary/ASCII).", flush=True)
+
+
+def assert_melsec(result: dict, service: str, listeners: set[tuple[str, int]]) -> None:
+    device = by_mac(result, DEVICES[service])
+    _, _, model, code = MELSEC_DEVICES[service]
+    evidence = [item for item in device["observations"] if item["source"] == "melsec"]
+    assert sorted(item["raw"]["transport"] for item in evidence) == sorted(
+        transport for transport, _ in listeners
+    ), (service, evidence)
+    for item in evidence:
+        assert item["fields"]["protocols"] == ["melsec"]
+        assert set(item["fields"]) <= {"protocols", "ipAddress", "macAddress", "lastSeen", "status"}
+        assert item["raw"] | {
+            "framing": "slmp-3e-binary",
+            "modelScope": "destination-module",
+            "modelName": model,
+            "modelCode": code,
+            "command": "0101",
+            "subcommand": "0000",
+            "endCode": "0000",
+        } == item["raw"]
+        assert "serialClaim" not in item["raw"]
+    assert {port["key"] for port in device["ports"] if port["source"] == "melsec"} == {
+        f"{transport}:{port}" for transport, port in listeners
+    }
+
+
+def verify_melsec_override(run_id: str) -> None:
+    ip = MELSEC_DEVICES["melsec_q"][0]
+    flags = (
+        "--no-profinet", "--no-s7", "--no-enip", "--no-bacnet", "--no-fins",
+        "--no-fox", "--no-dnp3", "--no-iec61850", "--no-modbus-tcp", "--no-netbios",
+        "--no-smb", "--no-rpc", "--no-http", "--no-ads", "--no-opcua", "--no-snmp",
+        "--no-lldp", "--no-cdp", "--melsec-endpoint", f"udp://{ip}:6000",
+    )
+    for scenario, extra, listeners in (
+        ("override", (), {("udp", 6000)}),
+        ("disabled", ("--disable-melsec",), set()),
+    ):
+        path = ARTIFACTS / f"melsec-{scenario}-{run_id}.otserver.json"
+        result = scan(path, [ip], *flags, *extra)
+        assert_melsec(result, "melsec_q", listeners)
+        os.chmod(path, 0o666)
+
+
 def assert_full(result: dict) -> None:
     assert result["format"] == "otserver-scan" and result["schemaVersion"] == 2
     assert result["scan"].get("partial", False) is False
     assert result["errors"] == []
     assert {device["macAddress"] for device in result["devices"]} == set(DEVICES.values())
+    assert_melsec(result, "melsec_iq_r", {("tcp", 5000), ("udp", 5000)})
+    assert_melsec(result, "melsec_q", {("tcp", 5001)})
     ads_device = by_mac(result, DEVICES["beckhoff_ads"])
     ads = observation(ads_device, "beckhoff-ads")
     assert ads["fields"]["protocols"] == ["beckhoff-ads"]
@@ -516,7 +621,7 @@ def assert_pnio(result: dict) -> None:
         pnio["fields"]["manufacturer"]
         == "Chengdu Zongheng Intelligence Control Technology Co., Ltd."
     )
-    by_index = {record["index"]: record["parsed"] for record in records}
+    by_index = {record["index"]: record["parsed"] for record in records if record["api"] == 0}
     assert by_index["0xF821"]["apis"][0]["api"] == 0
     assert [module["slot"] for module in by_index["0xF000"]["apis"][0]["modules"]] == [0, 1]
     assert by_index["0xAFF0"]["softwareRevision"] == "V1.2.3"
@@ -575,6 +680,65 @@ def assert_pnio_components(pnio: dict) -> None:
         assert port["statistics"][0]["counters"]["ifInOctets"] == 1
 
 
+def verify_sig200_reference() -> None:
+    from pycomm3 import CIPDriver
+
+    identity = CIPDriver.list_identity(SIG200_IP)
+    assert identity["product_name"] == "SIG200"
+    assert identity["product_code"] == 0x4100
+    with CIPDriver(SIG200_IP) as driver:
+        attributes = driver.generic_message(0x01, 0x01, 1, connected=False, route_path=False)
+        assert attributes and attributes.value[:6] == bytes.fromhex("2803 0c00 0041"), attributes
+        for port in range(1, 5):
+            reply = driver.generic_message(0x36, 0x96, port, connected=False, route_path=False)
+            assert reply, reply.error
+            value = reply.value
+            assert len(value) == 25 and value[:5] == bytes((1, 0, 0, 0, port))
+            assert value[5] == (0 if port == 1 else 4)
+            assert value[12:17] == (bytes.fromhex("0328 123456") if port == 1 else bytes(5))
+    print("SIG200 reference client passed (CIP identity and Read PortStatus).", flush=True)
+
+
+def assert_io_link(result: dict, enabled: bool) -> None:
+    siemens = by_mac(result, DEVICES["siemens"])
+    pnio = next(item["raw"] for item in siemens["observations"] if "pnioRecords" in (item.get("raw") or {}))
+    assert any(record["index"] == "0xAFF0" for record in pnio["pnioRecords"])
+    pnio_statuses = {
+        record["index"]: record["parsed"] for record in pnio["pnioRecords"]
+        if record["api"] == 0x4E01 and record["index"] in {"0xB000", "0xB200", "0xB201", "0xB202", "0xB203"}
+    }
+
+    sig200 = observation(by_mac(result, DEVICES["sig200"]), "ethernet-ip")["raw"]
+    assert sig200["vendorId"] == 0x0328 and sig200["productCode"] == 0x4100
+    assert any(read["class"] == 1 and read["outcome"] == "success" for read in sig200["cipReads"])
+    cip_statuses = {read["instance"]: read for read in sig200["cipReads"] if read["class"] == 0x96}
+    pnio_devices, cip_devices = (
+        [part for part in raw.get("physicalEntities", []) if part.get("componentType") == "io-link-device"]
+        for raw in (pnio, sig200)
+    )
+    if not enabled:
+        assert not (pnio_statuses or cip_statuses or pnio_devices or cip_devices)
+        return
+
+    assert set(pnio_statuses) == {"0xB000", "0xB200", "0xB201", "0xB202", "0xB203"}
+    assert pnio_statuses["0xB000"]["portCount"] == 4
+    for port in range(1, 5):
+        parsed = pnio_statuses[f"0x{0xB1FF + port:04X}"]
+        assert parsed["portStatus"] == ("io-link-mode" if port <= 2 else "no-device")
+        assert parsed["portNumber"] == port and parsed["deviceConnected"] == (port == 1)
+    assert set(cip_statuses) == {1, 2, 3, 4}
+    for port, read in cip_statuses.items():
+        assert read["service"] == 0x36 and read["outcome"] == "success"
+        assert read["value"]["portStatus"] == ("running" if port == 1 else "no-device")
+    for devices, device_id, parent_ref in (
+        (pnio_devices, 0x1234, "pnio:19969:2:1"),
+        (cip_devices, 0x123456, "enip:io-link-port:1"),
+    ):
+        device, = devices
+        assert (device["parentRef"], device["parentPosition"]) == (parent_ref, 1)
+        assert (device["ioLinkVendorId"], device["ioLinkDeviceId"]) == (0x0328, device_id)
+
+
 def assert_pnio_fallback(result: dict) -> None:
     assert result["errors"] == []
     assert len(result["devices"]) == 1
@@ -620,6 +784,10 @@ def main() -> None:
     netbios_disabled_path = ARTIFACTS / f"netbios-disabled-{run_id}.otserver.json"
     netbios_unresolved_path = ARTIFACTS / f"netbios-unresolved-{run_id}.otserver.json"
     set_snmp({"version": "2c", "community": "lab-public"})
+    verify_melsec_reference()
+    verify_sig200_reference()
+    verify_micro_otter.verify(scan, ARTIFACTS, run_id)
+    verify_melsec_override(run_id)
     verify_http(run_id)
     verify_ads(run_id)
     # Linux bridges suppress reserved LLDP multicast. Emit the independent fixture in the
@@ -638,14 +806,32 @@ def main() -> None:
             sender.bind(("eth0", 0))
             while not stopped.wait(0.5):
                 sender.send(frame)
-    emitter = threading.Thread(target=emit_lldp)
-    emitter.start()
+    emitters = [
+        threading.Thread(target=emit_lldp),
+        threading.Thread(target=verify_cdp.emit, args=(stopped,)),
+    ]
+    for emitter in emitters:
+        emitter.start()
+    disabled_path = ARTIFACTS / f"cdp-io-link-disabled-{run_id}.otserver.json"
     try:
         full = scan(full_path, TARGETS)
+        assert_full(full)
+        verify_cdp.assert_full(full, SCANNER_MAC, DEVICES["siemens"])
+        assert_io_link(full, enabled=True)
+        disabled = scan(
+            disabled_path, ["172.30.0.10", SIG200_IP], "--no-cdp", "--no-io-link",
+        )
+        verify_cdp.assert_disabled(disabled)
+        assert_io_link(disabled, enabled=False)
+        observation(by_mac(disabled, DEVICES["lldp"]), "lldp")
+        observation(by_mac(disabled, DEVICES["siemens"]), "snmp")
+        os.chmod(disabled_path, 0o666)
     finally:
         stopped.set()
-        emitter.join()
-    assert_full(full)
+        for emitter in emitters:
+            emitter.join()
+    print("CDP virtual lab passed (Scapy advertisements, CDP-MIB, disablement).", flush=True)
+    print("IO-Link virtual lab passed (PNIO and SIG200 port status, disablement).", flush=True)
     passive = observation(by_mac(full, DEVICES["lldp"]), "lldp")
     assert passive["raw"]["acquisition"]["mechanism"] == "passive-announcement"
     assert passive["fields"]["serialNumber"] == "LLDP-SERIAL-1"

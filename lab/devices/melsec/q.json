@@ -1,0 +1,18 @@
+{
+  "server": {
+    "bindAddress": "0.0.0.0",
+    "enableTcp": true,
+    "tcpPort": 5001,
+    "enableUdp": true,
+    "udpPort": 6000,
+    "dataCode": "Auto"
+  },
+  "plc": {
+    "profile": "melsec:qcpu:qj71e71-100",
+    "modelName": "Q02UCPU",
+    "modelCode": 611,
+    "runWriteAllowed": false,
+    "remoteResetAllowed": false
+  },
+  "api": { "enabled": false }
+}

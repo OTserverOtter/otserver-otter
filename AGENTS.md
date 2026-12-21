@@ -10,7 +10,7 @@ assets with native ARP, PROFINET DCP Identify and PNIO I&M record reads (EPM end
 bounded read requests, and DCE/RPC fragmentation/FACK handling), S7 identity, EtherNet/IP List
 Identity, BACnet ReadProperty, Omron FINS identity, Beckhoff ADS/AMS ServerInfo and bounded
 ReadDeviceInfo/ReadState requests, Niagara Fox hello, DNP3 Group 0 device attributes, Modbus TCP
-read-only device identification (FC 0x2B/0x0E and FC 0x11), NetBIOS Node
+read-only device identification (FC 0x2B/0x0E and FC 0x11), Mitsubishi MELSEC Read Type Name, NetBIOS Node
 Status, SMB1/2/3 and RPC NTLM challenge identity, OPC UA asset discovery,
 HTTP/HTTPS status/title/Server-header collection,
 SNMP GET/WALK, LLDP, and CDP. It exports
@@ -66,6 +66,19 @@ instructions are in `README.md`; detailed operator and development guidance foll
   (incremented per request), Protocol ID `0x0000`, matching Unit ID, and frame length; reject
   truncated, oversized, or unsolicited frames. `--no-modbus-tcp`, `noModbusTcp`, the GUI toggle, and
   legacy `noProtocols` disable this probe.
+- MELSEC checks TCP and UDP ports 5000, 5001, 5002,
+  1025, and 1026 on each eligible unicast scan target. Exclude known directed broadcasts even if
+  also listed as individual targets. Each listener gets one fixed binary 3E
+  Read Type Name (`0x0101`, subcommand `0x0000`) request with a two-second deadline and shared
+  pacing. Keep each correlated reply independently. Up to 32 explicit `--melsec-endpoint` /
+  `melsecEndpoints` entries replace the candidates for their corresponding IPv4 addresses.
+  `--disable-melsec` (`--no-melsec`), `noMelsec`, and
+  `noProtocols` disable probing without clearing the list. Managed sweeps require
+  `melsec-sweep-v1` and explicit `melsec: true` in the run snapshot. Assignments lacking the
+  wire flag and legacy `melsec: false` settings use explicit endpoints only. Do not add passive capture,
+  arbitrary port ranges, alternate routes, retries,
+  register reads, or control commands. Report the returned model and code as destination-module
+  evidence, never as serial, firmware, rack/slot, or installed-module data.
 - Keep protocol framing and parsing in `src/protocols/` or the existing dedicated modules. Reject
   truncated, oversized, mismatched, or unsolicited responses.
 - Beckhoff ADS sends one unicast ServerInfo request to UDP 48899 and only `ReadDeviceInfo` and
@@ -287,7 +300,7 @@ The GUI's controller section enrolls with a masked single-use token and offers *
 after enrollment. Run enrollment/installation off the UI thread, require the authorization checkbox,
 and never persist the token or managed protocol credentials.
 
-All discovery protocols are enabled by default. CLI `--no-<protocol>` switches and JSON `noArp`,
+The following discovery protocols are enabled by default. CLI `--no-<protocol>` switches and JSON `noArp`,
 `noProfinet`, `noS7`, `noEnip`, `noIoLink`, `noBacnet`, `noFins`, `noFox`, `noDnp3`, `noIec61850`, `noModbusTcp`, `noNetbios`,
 `noSmb`, `noRpc`, `noHttp`, `noAds`, `noOpcua`, `noSnmp`, `noLldp`, and `noCdp` disable them
 individually. SNMP inventory and LLDP/CDP neighbor evidence share credentials but have independent
@@ -528,6 +541,13 @@ containers, Docker Engine with Compose, and daemon access; Windows developers ma
 Scanner/Siemens containers receive only `NET_RAW`; no host networking or published protocol ports.
 The Siemens DCP responder waits 55 seconds to verify the one-minute capture window. JSON and logs
 remain under `lab/artifacts/`.
+The [MELSEC lab](lab/devices/melsec/README.md) runs two pinned, unmodified PLC Sim (SLMP) hosts
+on the internal bridge and checks Read Type Name with an independent client before Otter scans.
+The [IO-Link lab fixtures](lab/devices/io-link.md) use SICK's published PortStatus records over
+PROFINET and a separate OpENer SIG200 adapter checked with pycomm3. Scapy advertisements and
+SNMP Simulator CDP-MIB rows cover passive CDP and evidence-only SNMP neighbors. The
+[Micro-Otter fixture](lab/devices/micro-otter/README.md) uses Python and OpenSSL to check PQ-TLS
+inventory retrieval and certificate pinning independently of the Rust server.
 `./lab/test-pnio.sh` also tests ARP-only discovery with silent DCP and rejected API/module
 enumeration, confirming primary firmware recovery and per-record diagnostics.
 

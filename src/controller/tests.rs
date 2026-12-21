@@ -394,7 +394,9 @@ fn scanner_report_bounds_adapter_and_address_inventory() {
     assert!(
         report.capabilities.contains(&"self-report-v1")
             && report.capabilities.contains(&"self-report-v2")
-            && report.capabilities.contains(&"micro-otter-v1"),
+            && report.capabilities.contains(&"micro-otter-v1")
+            && report.capabilities.contains(&"melsec-v1")
+            && report.capabilities.contains(&"melsec-sweep-v1"),
         "{:?}",
         report.capabilities
     );
@@ -1052,10 +1054,14 @@ fn configuration_maps_profile_options_and_separate_credentials() {
     ] {
         job.configuration[option] = json!(true);
     }
+    job.configuration["noProtocols"] = json!(false);
     job.configuration["opcuaPorts"] = json!([4841]);
     job.configuration["adsSourceNetId"] = json!("192.0.2.2.1.1");
     job.configuration["adsTargetNetIds"] = json!({"192.0.2.10": "10.0.0.10.1.1"});
     job.configuration["adsPorts"] = json!([851, 801]);
+    job.configuration["melsecEndpoints"] = json!(["tcp://192.0.2.1:5000"]);
+    job.configuration["melsec"] = json!(true);
+    job.configuration["noMelsec"] = json!(false);
     job.configuration["microOtter"] = json!(true);
     job.configuration["microOtterPort"] = json!(7984);
     job.configuration["microOtterAuthMode"] = json!("password");
@@ -1093,6 +1099,44 @@ fn configuration_maps_profile_options_and_separate_credentials() {
         [10, 0, 0, 10, 1, 1]
     );
     assert_eq!(options.ads.ams_ports, [851, 801]);
+    assert_eq!(
+        options.melsec_endpoints[&"192.0.2.1".parse().unwrap()].port,
+        5000
+    );
+    assert!(options.melsec);
+    let legacy_assignment = assignment(&api);
+    let legacy_options = resolve_scan(
+        ScanArgs::default(),
+        mapped_config(&legacy_assignment, &api, &scanner()).unwrap(),
+        None,
+    )
+    .unwrap();
+    assert!(!legacy_options.melsec);
+    let mut legacy_disabled = assignment(&api);
+    legacy_disabled.configuration["melsecEndpoints"] = json!(["tcp://192.0.2.1:5000"]);
+    legacy_disabled.configuration["noProtocols"] = json!(true);
+    assert!(
+        resolve_scan(
+            ScanArgs::default(),
+            mapped_config(&legacy_disabled, &api, &scanner()).unwrap(),
+            None
+        )
+        .unwrap()
+        .melsec_endpoints
+        .is_empty()
+    );
+    let mut melsec_disabled = assignment(&api);
+    melsec_disabled.configuration["melsec"] = json!(true);
+    melsec_disabled.configuration["melsecEndpoints"] = json!(["tcp://192.0.2.1:5000"]);
+    melsec_disabled.configuration["noMelsec"] = json!(true);
+    let disabled_options = resolve_scan(
+        ScanArgs::default(),
+        mapped_config(&melsec_disabled, &api, &scanner()).unwrap(),
+        None,
+    )
+    .unwrap();
+    assert!(!disabled_options.melsec);
+    assert!(disabled_options.melsec_endpoints.is_empty());
     assert_eq!(options.snmp[0].username.as_deref(), Some("inventory"));
     assert!(options.micro_otter.enabled);
     assert_eq!(options.micro_otter.port, 7984);

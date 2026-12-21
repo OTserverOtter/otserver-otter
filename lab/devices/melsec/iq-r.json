@@ -1,0 +1,18 @@
+{
+  "server": {
+    "bindAddress": "0.0.0.0",
+    "enableTcp": true,
+    "tcpPort": 5000,
+    "enableUdp": true,
+    "udpPort": 5000,
+    "dataCode": "Binary"
+  },
+  "plc": {
+    "profile": "melsec:iq-r",
+    "modelName": "R08CPU",
+    "modelCode": 18433,
+    "runWriteAllowed": false,
+    "remoteResetAllowed": false
+  },
+  "api": { "enabled": false }
+}

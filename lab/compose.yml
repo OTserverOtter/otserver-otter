@@ -186,6 +186,55 @@ services:
         ipv4_address: 172.30.0.15
         mac_address: '02:00:00:00:00:15'
 
+  melsec_iq_r: &melsec
+    build:
+      context: devices/melsec
+    image: otter-lab-plc-sim:0.1.3
+    cap_drop: [ALL]
+    volumes:
+      - ./devices/melsec/iq-r.json:/plc.json:ro,Z
+    networks:
+      ot_lab:
+        ipv4_address: 172.30.0.23
+        mac_address: '02:00:00:00:00:23'
+
+  melsec_q:
+    <<: *melsec
+    volumes:
+      - ./devices/melsec/q.json:/plc.json:ro,Z
+    networks:
+      ot_lab:
+        ipv4_address: 172.30.0.24
+        mac_address: '02:00:00:00:00:24'
+
+  micro_otter:
+    build:
+      context: .
+      dockerfile: devices/micro-otter/Dockerfile
+    cap_drop: [ALL]
+    healthcheck:
+      test: [CMD, python3, -c, "import socket; socket.create_connection(('127.0.0.1', 7984), 2).close()"]
+      interval: 1s
+      timeout: 3s
+      retries: 20
+    networks:
+      ot_lab:
+        ipv4_address: 172.30.0.25
+        mac_address: '02:00:00:00:00:25'
+
+  sig200:
+    build:
+      context: .
+      dockerfile: devices/Dockerfile.opener
+      args:
+        SIG200: '1'
+    cap_add: [NET_RAW]
+    healthcheck: *process-health
+    networks:
+      ot_lab:
+        ipv4_address: 172.30.0.26
+        mac_address: '02:00:00:00:00:26'
+
   test:
     build:
       context: ..
@@ -205,6 +254,10 @@ services:
       netbios: { condition: service_healthy }
       smb1: { condition: service_healthy }
       opcua: { condition: service_healthy }
+      melsec_iq_r: { condition: service_started }
+      melsec_q: { condition: service_started }
+      micro_otter: { condition: service_healthy }
+      sig200: { condition: service_healthy }
     volumes:
       - ./artifacts:/artifacts:Z
     networks:

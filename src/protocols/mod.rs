@@ -16,6 +16,7 @@ mod fins;
 mod fox;
 mod http;
 mod iec61850;
+mod melsec;
 mod modbus;
 mod netbios;
 mod ntlm;
@@ -31,6 +32,49 @@ pub use opcua::{
 };
 
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MelsecEndpoint {
+    pub port: u16,
+    pub transport: MelsecTransport,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MelsecTransport {
+    Tcp,
+    Udp,
+}
+
+pub const MELSEC_DEFAULT_ENDPOINTS: [MelsecEndpoint; 10] = {
+    let ports = [5000, 5001, 5002, 1025, 1026];
+    let mut endpoints = [MelsecEndpoint {
+        port: 0,
+        transport: MelsecTransport::Tcp,
+    }; 10];
+    let mut i = 0;
+    while i < ports.len() {
+        endpoints[2 * i].port = ports[i];
+        endpoints[2 * i + 1] = MelsecEndpoint {
+            port: ports[i],
+            transport: MelsecTransport::Udp,
+        };
+        i += 1;
+    }
+    endpoints
+};
+
+pub fn melsec_unicast(target: Ipv4Addr) -> bool {
+    !target.is_unspecified() && target.octets()[0] < 224
+}
+
+impl MelsecTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
 
 pub struct ProbeResult {
     pub observations: Vec<Observation>,
@@ -202,72 +246,59 @@ pub async fn scan_with_cancellation(
     ads_settings: &AdsSettings,
     cancelled: &AtomicBool,
 ) -> ProbeResult {
-    if selection.any() {
+    scan_with_melsec(target, mac, selection, opcua, ads_settings, cancelled, None).await
+}
+
+pub async fn scan_with_melsec(
+    target: Ipv4Addr,
+    mac: Option<&str>,
+    selection: Selection,
+    opcua: &opcua::ProbeSettings,
+    ads_settings: &AdsSettings,
+    cancelled: &AtomicBool,
+    melsec_endpoint: Option<MelsecEndpoint>,
+) -> ProbeResult {
+    scan_with_melsec_endpoints(
+        target,
+        mac,
+        selection,
+        opcua,
+        ads_settings,
+        cancelled,
+        melsec_endpoint.as_slice(),
+    )
+    .await
+}
+
+pub async fn scan_with_melsec_endpoints(
+    target: Ipv4Addr,
+    mac: Option<&str>,
+    selection: Selection,
+    opcua: &opcua::ProbeSettings,
+    ads_settings: &AdsSettings,
+    cancelled: &AtomicBool,
+    melsec_endpoints: &[MelsecEndpoint],
+) -> ProbeResult {
+    const FIRST_MELSEC_PROBE: usize = 15;
+    let melsec_endpoints = if melsec_unicast(target) {
+        &melsec_endpoints[..melsec_endpoints.len().min(MELSEC_DEFAULT_ENDPOINTS.len())]
+    } else {
+        &[]
+    };
+    if selection.any() || !melsec_endpoints.is_empty() {
         crate::traffic::wait().await;
     }
     let completed = Mutex::new(Vec::new());
-    let probes = async {
-        tokio::join!(
-            collect_probe(0, probe_if(selection.s7, s7::probe(target)), &completed),
-            collect_probe(
-                1,
-                probe_if(selection.enip, enip::probe(target, selection.io_link),),
-                &completed,
-            ),
-            collect_probe(
-                2,
-                probe_if(selection.bacnet, bacnet::probe(target)),
-                &completed
-            ),
-            collect_probe(3, probe_if(selection.fins, fins::probe(target)), &completed),
-            collect_probe(4, probe_if(selection.fox, fox::probe(target)), &completed),
-            collect_probe(5, probe_if(selection.dnp3, dnp3::probe(target)), &completed),
-            collect_probe(
-                6,
-                probe_if(selection.iec61850, iec61850::probe(target, iec61850::PORT)),
-                &completed
-            ),
-            collect_probe(
-                7,
-                probe_if(selection.netbios, netbios::probe(target)),
-                &completed
-            ),
-            collect_probe(8, probe_if(selection.smb, smb::probe(target)), &completed),
-            collect_probe(9, probe_if(selection.rpc, rpc::probe(target)), &completed),
-            collect_probe(
-                10,
-                probe_if(selection.opcua, opcua::probe(target, opcua)),
-                &completed
-            ),
-            collect_probe(
-                11,
-                probe_if(selection.http, http::probe(target, 80, false)),
-                &completed
-            ),
-            collect_probe(
-                12,
-                probe_if(selection.http, http::probe(target, 443, true)),
-                &completed
-            ),
-            collect_probe(
-                13,
-                async {
-                    let mut checkpoint = |finding| store_probe_result(13, Ok(finding), &completed);
-                    probe_if(
-                        selection.ads,
-                        ads::probe(target, ads_settings, cancelled, &mut checkpoint),
-                    )
-                    .await
-                },
-                &completed,
-            ),
-            collect_probe(
-                14,
-                probe_if(selection.modbus_tcp, modbus::probe(target)),
-                &completed,
-            ),
-        );
-    };
+    let probes = join_probes(build_probes(
+        target,
+        selection,
+        opcua,
+        ads_settings,
+        cancelled,
+        melsec_endpoints,
+        FIRST_MELSEC_PROBE,
+        &completed,
+    ));
     let cancellation = async {
         while !cancelled.load(Ordering::Relaxed) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -326,18 +357,34 @@ pub async fn scan_with_cancellation(
             take(14),
         ),
     ];
-    for (enabled, source, protocol, mut result) in results {
-        if !enabled {
-            continue;
-        }
+    let native_results = results
+        .into_iter()
+        .filter(|(enabled, _, _, _)| *enabled)
+        .map(|(_, source, protocol, result)| (source, protocol, result, None));
+    let melsec_results = melsec_endpoints.iter().enumerate().map(|(index, config)| {
+        (
+            Source::Melsec,
+            "melsec",
+            take(FIRST_MELSEC_PROBE + index),
+            Some(config),
+        )
+    });
+    for (source, protocol, mut result, melsec_endpoint) in native_results.chain(melsec_results) {
         if protocol == "beckhoff-ads"
             && cancelled.load(Ordering::Relaxed)
             && let Ok(Some(finding)) = &mut result
         {
             ads::mark_cancelled(finding);
         }
-        let endpoint = endpoint(protocol, target, opcua, ads_settings);
-        let (status, stage, messages) = classify_result(protocol, &endpoint, cancelled, &result);
+        let endpoint = match melsec_endpoint {
+            Some(config) => format!("{}/{}", config.transport.as_str(), config.port),
+            _ => endpoint(protocol, target, opcua, ads_settings),
+        };
+        let (status, mut stage, messages) =
+            classify_result(protocol, &endpoint, cancelled, &result);
+        if protocol == "melsec" && matches!(stage, "probe" | "response") {
+            stage = "read-type-name";
+        }
         outcomes.push(ProbeOutcome {
             source,
             protocol,
@@ -373,10 +420,11 @@ pub async fn scan_with_cancellation(
                     );
                     raw.insert(
                         "subject".into(),
-                        mac.map_or_else(
-                            || serde_json::json!({ "kind": "endpoint", "ipAddress": target }),
-                            |mac| serde_json::json!({ "kind": "device", "macAddress": mac }),
-                        ),
+                        mac.filter(|_| finding.source != Source::Melsec)
+                            .map_or_else(
+                                || serde_json::json!({ "kind": "endpoint", "ipAddress": target }),
+                                |mac| serde_json::json!({ "kind": "device", "macAddress": mac }),
+                            ),
                     );
                     raw.insert(
                         "listeners".into(),
@@ -507,6 +555,7 @@ fn diagnostic_stage(protocol: &str, message: &str) -> &'static str {
             "modbus-report-server-id"
         }
         "modbus-tcp" => "modbus-read-device-id",
+        "melsec" => "read-type-name",
         "netbios" => "node-status",
         "smb" if message.contains("identity") || message.contains("challenge") => "session-setup",
         "smb" => "negotiate",
@@ -600,6 +649,173 @@ fn classify_result(
 }
 
 type CompletedProbes = Mutex<Vec<(usize, Result<Option<Finding>, String>)>>;
+type BoxedProbe<'a> = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+#[allow(clippy::too_many_arguments)]
+fn build_probes<'a>(
+    target: Ipv4Addr,
+    selection: Selection,
+    opcua: &'a opcua::ProbeSettings,
+    ads_settings: &'a AdsSettings,
+    cancelled: &'a AtomicBool,
+    melsec_endpoints: &'a [MelsecEndpoint],
+    first_melsec_probe: usize,
+    completed: &'a CompletedProbes,
+) -> Vec<BoxedProbe<'a>> {
+    let mut probes = Vec::new();
+    push_probe(
+        &mut probes,
+        selection.s7,
+        0,
+        || s7::probe(target),
+        completed,
+    );
+    push_probe(
+        &mut probes,
+        selection.enip,
+        1,
+        || enip::probe(target, selection.io_link),
+        completed,
+    );
+    push_probe(
+        &mut probes,
+        selection.bacnet,
+        2,
+        || bacnet::probe(target),
+        completed,
+    );
+    push_probe(
+        &mut probes,
+        selection.fins,
+        3,
+        || fins::probe(target),
+        completed,
+    );
+    push_probe(
+        &mut probes,
+        selection.fox,
+        4,
+        || fox::probe(target),
+        completed,
+    );
+    push_probe(
+        &mut probes,
+        selection.dnp3,
+        5,
+        || dnp3::probe(target),
+        completed,
+    );
+    push_probe(
+        &mut probes,
+        selection.iec61850,
+        6,
+        || iec61850::probe(target, iec61850::PORT),
+        completed,
+    );
+    push_probe(
+        &mut probes,
+        selection.netbios,
+        7,
+        || netbios::probe(target),
+        completed,
+    );
+    push_probe(
+        &mut probes,
+        selection.smb,
+        8,
+        || smb::probe(target),
+        completed,
+    );
+    push_probe(
+        &mut probes,
+        selection.rpc,
+        9,
+        || rpc::probe(target),
+        completed,
+    );
+    push_probe(
+        &mut probes,
+        selection.opcua,
+        10,
+        || opcua::probe(target, opcua),
+        completed,
+    );
+    push_probe(
+        &mut probes,
+        selection.http,
+        11,
+        || http::probe(target, 80, false),
+        completed,
+    );
+    push_probe(
+        &mut probes,
+        selection.http,
+        12,
+        || http::probe(target, 443, true),
+        completed,
+    );
+    push_probe(
+        &mut probes,
+        selection.ads,
+        13,
+        || async move {
+            let mut checkpoint = |finding| store_probe_result(13, Ok(finding), completed);
+            ads::probe(target, ads_settings, cancelled, &mut checkpoint).await
+        },
+        completed,
+    );
+    push_probe(
+        &mut probes,
+        selection.modbus_tcp,
+        14,
+        || modbus::probe(target),
+        completed,
+    );
+    let candidate = melsec_endpoints.len() > 1;
+    for (index, &endpoint) in melsec_endpoints.iter().enumerate() {
+        push_probe(
+            &mut probes,
+            true,
+            first_melsec_probe + index,
+            || melsec::probe(target, endpoint, cancelled, candidate),
+            completed,
+        );
+    }
+    probes
+}
+
+fn push_probe<'a, F>(
+    probes: &mut Vec<BoxedProbe<'a>>,
+    enabled: bool,
+    index: usize,
+    make_probe: impl FnOnce() -> F,
+    completed: &'a CompletedProbes,
+) where
+    F: Future<Output = Result<Option<Finding>, String>> + Send + 'a,
+{
+    if enabled {
+        probes.push(Box::pin(collect_probe(index, make_probe(), completed)));
+    }
+}
+
+async fn join_probes(mut probes: Vec<BoxedProbe<'_>>) {
+    std::future::poll_fn(|cx| {
+        let mut index = 0;
+        while index < probes.len() {
+            if probes[index].as_mut().poll(cx).is_ready() {
+                drop(probes.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        if probes.is_empty() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
 
 async fn collect_probe(
     index: usize,
@@ -622,13 +838,6 @@ fn store_probe_result(
     } else {
         completed.push((index, result));
     }
-}
-
-async fn probe_if(
-    enabled: bool,
-    probe: impl Future<Output = Result<Option<Finding>, String>>,
-) -> Result<Option<Finding>, String> {
-    if enabled { probe.await } else { Ok(None) }
 }
 
 fn port(protocol: &str, number: u16, source: Source, raw: Value) -> Port {
@@ -1410,14 +1619,31 @@ mod tests {
     #[tokio::test]
     async fn disabled_probe_is_not_polled_and_enabled_probe_is_collected() {
         let polled = std::sync::Arc::new(AtomicBool::new(false));
-        let result = probe_if(false, mark_polled(std::sync::Arc::clone(&polled))).await;
-        assert!(matches!(result, Ok(None)));
+        let completed = Mutex::new(Vec::new());
+        let mut probes = Vec::new();
+        push_probe(
+            &mut probes,
+            false,
+            0,
+            || mark_polled(std::sync::Arc::clone(&polled)),
+            &completed,
+        );
+        assert!(probes.is_empty());
+        join_probes(probes).await;
         assert!(!polled.load(Ordering::Relaxed));
-        assert!(matches!(
-            probe_if(true, mark_polled(std::sync::Arc::clone(&polled))).await,
-            Ok(None)
-        ));
+
+        let mut probes = Vec::new();
+        push_probe(
+            &mut probes,
+            true,
+            0,
+            || mark_polled(std::sync::Arc::clone(&polled)),
+            &completed,
+        );
+        assert_eq!(probes.len(), 1);
+        join_probes(probes).await;
         assert!(polled.load(Ordering::Relaxed));
+        assert_eq!(completed.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -1468,6 +1694,7 @@ mod tests {
                 "modbus-report-server-id",
             ),
             ("modbus-tcp", "other", "modbus-read-device-id"),
+            ("melsec", "invalid response", "read-type-name"),
             ("netbios", "other", "node-status"),
             ("smb", "identity rejected", "session-setup"),
             ("smb", "NTLM challenge rejected", "session-setup"),
@@ -1502,5 +1729,155 @@ mod tests {
                 "{protocol}: {message}"
             );
         }
+    }
+
+    fn melsec_success_response(model: &[u8; 16], model_code: u16) -> Vec<u8> {
+        let mut response = vec![0; 29];
+        response[..7].copy_from_slice(&[0xd0, 0x00, 0x00, 0xff, 0xff, 0x03, 0x00]);
+        response[7..9].copy_from_slice(&20_u16.to_le_bytes());
+        response[11..27].copy_from_slice(model);
+        response[27..29].copy_from_slice(&model_code.to_le_bytes());
+        response
+    }
+
+    fn no_native_selection() -> Selection {
+        Selection {
+            s7: false,
+            enip: false,
+            io_link: false,
+            bacnet: false,
+            fins: false,
+            fox: false,
+            dnp3: false,
+            iec61850: false,
+            modbus_tcp: false,
+            netbios: false,
+            smb: false,
+            rpc: false,
+            http: false,
+            opcua: false,
+            ads: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_with_melsec_collects_endpoint_scoped_observation_and_diagnostic_stage() {
+        let _network = crate::network_test_lock().await;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 15];
+            stream.read_exact(&mut request).await.unwrap();
+            stream
+                .write_all(&melsec_success_response(b"Q02UCPU         ", 0x0263))
+                .await
+                .unwrap();
+        });
+
+        let result = scan_with_melsec(
+            Ipv4Addr::LOCALHOST,
+            Some("00:11:22:33:44:55"),
+            no_native_selection(),
+            &opcua::ProbeSettings::default(),
+            &AdsSettings::default(),
+            &AtomicBool::new(false),
+            Some(MelsecEndpoint {
+                port,
+                transport: MelsecTransport::Tcp,
+            }),
+        )
+        .await;
+        server.await.unwrap();
+
+        assert_eq!(result.observations.len(), 1);
+        let observation = &result.observations[0];
+        assert_eq!(observation.source, Source::Melsec);
+        assert_eq!(observation.raw["modelName"], "Q02UCPU");
+        assert_eq!(observation.raw["family"], "MELSEC-Q");
+        assert_eq!(observation.raw["subject"]["kind"], "endpoint");
+        assert_eq!(observation.raw["subject"]["ipAddress"], "127.0.0.1");
+        assert_eq!(result.ports.len(), 1);
+        assert_eq!(result.ports[0].key, format!("tcp:{port}"));
+        assert_eq!(result.outcomes.len(), 1);
+        assert_eq!(result.outcomes[0].source, Source::Melsec);
+        assert_eq!(result.outcomes[0].protocol, "melsec");
+        assert_eq!(result.outcomes[0].status, ProbeStatus::Success);
+        assert_eq!(result.outcomes[0].endpoint, format!("tcp/{port}"));
+        assert_eq!(result.outcomes[0].stage, "read-type-name");
+    }
+
+    #[tokio::test]
+    async fn scan_with_melsec_endpoints_handles_multi_endpoint_udp_and_non_unicast_targets() {
+        let _network = crate::network_test_lock().await;
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let udp_port = udp.local_addr().unwrap().port();
+        let udp_server = tokio::spawn(async move {
+            let mut request = [0; 15];
+            let (len, peer) = udp.recv_from(&mut request).await.unwrap();
+            assert_eq!(len, request.len());
+            udp.send_to(&melsec_success_response(b"L02CPU          ", 0x0541), peer)
+                .await
+                .unwrap();
+        });
+        let unrelated = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let unrelated_port = unrelated.local_addr().unwrap().port();
+        let unrelated_server = tokio::spawn(async move {
+            let (mut stream, _) = unrelated.accept().await.unwrap();
+            let mut request = [0; 15];
+            stream.read_exact(&mut request).await.unwrap();
+            stream.write_all(b"HTTP/1.1 400 Bad Request").await.unwrap();
+        });
+
+        let endpoints = [
+            MelsecEndpoint {
+                port: udp_port,
+                transport: MelsecTransport::Udp,
+            },
+            MelsecEndpoint {
+                port: unrelated_port,
+                transport: MelsecTransport::Tcp,
+            },
+        ];
+        let result = scan_with_melsec_endpoints(
+            Ipv4Addr::LOCALHOST,
+            None,
+            no_native_selection(),
+            &opcua::ProbeSettings::default(),
+            &AdsSettings::default(),
+            &AtomicBool::new(false),
+            &endpoints,
+        )
+        .await;
+        udp_server.await.unwrap();
+        unrelated_server.await.unwrap();
+
+        assert_eq!(result.observations.len(), 1);
+        assert_eq!(result.observations[0].raw["family"], "MELSEC-L");
+        assert_eq!(result.outcomes.len(), 2);
+        assert_eq!(result.outcomes[0].endpoint, format!("udp/{udp_port}"));
+        assert_eq!(result.outcomes[0].status, ProbeStatus::Success);
+        assert_eq!(result.outcomes[0].stage, "read-type-name");
+        assert_eq!(result.outcomes[1].endpoint, format!("tcp/{unrelated_port}"));
+        assert_eq!(result.outcomes[1].status, ProbeStatus::NoResponse);
+        assert_eq!(result.outcomes[1].stage, "read-type-name");
+
+        let multicast = scan_with_melsec_endpoints(
+            Ipv4Addr::new(224, 0, 0, 1),
+            None,
+            no_native_selection(),
+            &opcua::ProbeSettings::default(),
+            &AdsSettings::default(),
+            &AtomicBool::new(false),
+            &MELSEC_DEFAULT_ENDPOINTS,
+        )
+        .await;
+        assert!(multicast.observations.is_empty());
+        assert!(multicast.outcomes.is_empty());
+        assert!(!melsec_unicast(Ipv4Addr::UNSPECIFIED));
+        assert!(!melsec_unicast(Ipv4Addr::new(224, 0, 0, 1)));
+        assert!(melsec_unicast(Ipv4Addr::LOCALHOST));
+        assert_eq!(MelsecTransport::Tcp.as_str(), "tcp");
+        assert_eq!(MelsecTransport::Udp.as_str(), "udp");
     }
 }

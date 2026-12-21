@@ -366,6 +366,8 @@ pub struct GuiApp {
     dnp3_enabled: bool,
     iec61850_enabled: bool,
     modbus_tcp_enabled: bool,
+    melsec_endpoints: String,
+    melsec_enabled: bool,
     netbios_enabled: bool,
     smb_enabled: bool,
     rpc_enabled: bool,
@@ -465,6 +467,8 @@ impl GuiApp {
             dnp3_enabled: true,
             iec61850_enabled: true,
             modbus_tcp_enabled: true,
+            melsec_endpoints: String::new(),
+            melsec_enabled: true,
             netbios_enabled: true,
             smb_enabled: true,
             rpc_enabled: true,
@@ -572,6 +576,10 @@ impl GuiApp {
         self.iec61850_enabled = !(legacy_native_disabled || config.no_iec61850.unwrap_or(false));
         self.modbus_tcp_enabled =
             !(legacy_native_disabled || config.no_modbus_tcp.unwrap_or(false));
+        self.melsec_endpoints = config.melsec_endpoints.unwrap_or_default().join("\n");
+        self.melsec_enabled = !(legacy_native_disabled
+            || config.no_melsec.unwrap_or(false)
+            || config.melsec == Some(false));
         self.netbios_enabled = !(legacy_native_disabled || config.no_netbios.unwrap_or(false));
         self.smb_enabled = !(legacy_native_disabled || config.no_smb.unwrap_or(false));
         self.rpc_enabled = !(legacy_native_disabled || config.no_rpc.unwrap_or(false));
@@ -793,6 +801,16 @@ impl GuiApp {
         config.no_dnp3 = (!self.dnp3_enabled).then_some(true);
         config.no_iec61850 = (!self.iec61850_enabled).then_some(true);
         config.no_modbus_tcp = (!self.modbus_tcp_enabled).then_some(true);
+        let melsec_endpoints = self
+            .melsec_endpoints
+            .lines()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        config.melsec_endpoints = (!melsec_endpoints.is_empty()).then_some(melsec_endpoints);
+        config.melsec = None;
+        config.no_melsec = (!self.melsec_enabled).then_some(true);
         config.no_netbios = (!self.netbios_enabled).then_some(true);
         config.no_smb = (!self.smb_enabled).then_some(true);
         config.no_rpc = (!self.rpc_enabled).then_some(true);
@@ -1814,6 +1832,7 @@ impl GuiApp {
                                 ("SNMP", &mut self.snmp_enabled),
                                 ("LLDP", &mut self.lldp_enabled),
                                 ("CDP", &mut self.cdp_enabled),
+                                ("MELSEC", &mut self.melsec_enabled),
                             ] {
                                 protocol_changed |= ui.toggle_value(enabled, label).changed();
                             }
@@ -1833,6 +1852,15 @@ impl GuiApp {
                     ui.small(
                         "Protocols above are active by default; optional features below must be explicitly activated.",
                     );
+                    ui.label("Optional custom MELSEC endpoint per target (tcp://IPv4:PORT or udp://IPv4:PORT; max 32):");
+                    protocol_changed |= ui
+                        .add_enabled(
+                            !self.is_scanning,
+                            egui::TextEdit::multiline(&mut self.melsec_endpoints)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed();
                     if protocol_changed {
                         self.save_config();
                     }
@@ -3015,12 +3043,16 @@ mod tests {
             directory: directory.clone(),
         };
         let output = directory.join("scan.json");
+        let melsec_receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        melsec_receiver.set_nonblocking(true).unwrap();
+        let melsec_port = melsec_receiver.local_addr().unwrap().port();
         let config = ScannerConfig {
             targets: Some(vec!["127.0.0.1".into()]),
             interface: Some("lo".into()),
             source_mac: Some("00:11:22:33:44:55".into()),
             output: Some(output.clone()),
             no_protocols: Some(true),
+            melsec_endpoints: Some(vec![format!("udp://127.0.0.1:{melsec_port}")]),
             no_arp: Some(true),
             no_profinet: Some(true),
             no_snmp: Some(true),
@@ -3046,6 +3078,16 @@ mod tests {
         let saved: ScannerConfig =
             serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
         assert_eq!(saved.output.as_deref(), Some(output.as_path()));
+        assert_eq!(
+            saved.melsec_endpoints,
+            Some(vec![format!("udp://127.0.0.1:{melsec_port}")])
+        );
+        assert_eq!(saved.no_melsec, Some(true));
+        let mut datagram = [0; 64];
+        assert_eq!(
+            melsec_receiver.recv_from(&mut datagram).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         let export: serde_json::Value =
             serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
         assert_eq!(export["format"], "otserver-scan");
@@ -3452,6 +3494,92 @@ mod tests {
             assert_eq!(app.to_config().no_modbus_tcp, (!disabled).then_some(true));
             assert_eq!(app.to_config().no_protocols, None);
         }
+    }
+
+    #[test]
+    fn melsec_endpoints_roundtrip_as_explicit_lines() {
+        let config = ScannerConfig {
+            melsec_endpoints: Some(vec![
+                "tcp://192.0.2.1:5000".into(),
+                "udp://192.0.2.2:5001".into(),
+            ]),
+            ..ScannerConfig::default()
+        };
+        let mut app = GuiApp::new(ScannerConfigs::Single(Box::new(config)));
+        assert_eq!(
+            app.to_config().melsec_endpoints,
+            Some(vec![
+                "tcp://192.0.2.1:5000".into(),
+                "udp://192.0.2.2:5001".into()
+            ])
+        );
+        app.melsec_endpoints = "tcp://192.0.2.3:5002\n".into();
+        assert_eq!(
+            app.to_config().melsec_endpoints,
+            Some(vec!["tcp://192.0.2.3:5002".into()])
+        );
+    }
+
+    #[test]
+    fn disabled_melsec_settings_preserve_dormant_endpoints() {
+        for (no_protocols, no_melsec) in [(Some(true), None), (None, Some(true))] {
+            let config = ScannerConfig {
+                no_protocols,
+                no_melsec,
+                melsec: Some(true),
+                melsec_endpoints: Some(vec!["tcp://192.0.2.1:5000".into()]),
+                ..ScannerConfig::default()
+            };
+            let mut app = GuiApp::new(ScannerConfigs::Single(Box::new(config)));
+            assert_eq!(app.melsec_endpoints, "tcp://192.0.2.1:5000");
+            assert!(!app.melsec_enabled);
+            let saved = app.to_config();
+            assert_eq!(
+                saved.melsec_endpoints,
+                Some(vec!["tcp://192.0.2.1:5000".into()])
+            );
+            assert_eq!(saved.no_melsec, Some(true));
+            app.melsec_enabled = true;
+            assert_eq!(app.to_config().no_melsec, None);
+            assert_eq!(app.to_config().melsec, None);
+        }
+    }
+
+    #[test]
+    fn melsec_toggle_roundtrips_without_removing_custom_endpoints() {
+        let config = ScannerConfig {
+            melsec_endpoints: Some(vec!["tcp://192.0.2.1:5000".into()]),
+            ..ScannerConfig::default()
+        };
+        let mut app = GuiApp::new(ScannerConfigs::Single(Box::new(config)));
+        assert!(app.melsec_enabled);
+        app.melsec_enabled = false;
+        let saved = app.to_config();
+        assert_eq!(saved.no_melsec, Some(true));
+        assert_eq!(
+            saved.melsec_endpoints,
+            Some(vec!["tcp://192.0.2.1:5000".into()])
+        );
+    }
+
+    #[test]
+    fn enabling_melsec_does_not_override_legacy_disable() {
+        let config = ScannerConfig {
+            no_melsec: Some(true),
+            melsec_endpoints: Some(vec!["tcp://192.0.2.1:5000".into()]),
+            ..ScannerConfig::default()
+        };
+        let mut app = GuiApp::new(ScannerConfigs::Single(Box::new(config)));
+        assert!(!app.melsec_enabled);
+        assert_eq!(app.to_config().no_melsec, Some(true));
+
+        app.melsec_enabled = true;
+        let saved = app.to_config();
+        assert_eq!(saved.no_melsec, None);
+        assert_eq!(
+            saved.melsec_endpoints,
+            Some(vec!["tcp://192.0.2.1:5000".into()])
+        );
     }
 
     #[test]

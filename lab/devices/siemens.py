@@ -231,9 +231,23 @@ def im5_record() -> bytes:
     return record_block(0x0025, (4).to_bytes(2, "big") + b"".join(entries))
 
 
-def pnio_record(index: int) -> bytes:
+def pnio_record(index: int, api: int = 0, slot: int = 0, subslot: int = 1) -> bytes:
     if index == 0xF821:
-        return record_block(0x001A, (1).to_bytes(2, "big") + (0).to_bytes(4, "big"))
+        return record_block(0x001A, bytes.fromhex("0002 00000000 00004e01"))
+    if api == 0x4E01 and index in (0xF840, 0xF000):
+        payload = bytes.fromhex("0001 00004e01 0001 0002 00001111 0001 0001 00002222")
+        return record_block(0x0030 if index == 0xF840 else 0x0013, payload,
+                            (1, 0) if index == 0xF840 else (1, 1))
+    if api == 0x4E01 and slot == 2 and subslot == 1:
+        # SICK SIG200 PROFINET manual 8017853, sections 7.1.2.1.2.3 and 7.1.2.2.1.9.
+        if index == 0xB000:
+            return bytes.fromhex("0100 0000 04 b400")
+        if 0xB200 <= index <= 0xB203:
+            port = index - 0xB200 + 1
+            if port == 1:
+                return bytes.fromhex("0100 01 00 b0 00 03 11 03 10 0328 00001234 00 00")
+            status = 0 if port == 2 else 4
+            return bytes((1, 0, port, status, 0x10)) + bytes(13)
     if index == 0xF840:
         return module_record(0x0030, (1, 0))
     if index == 0xF000:
@@ -348,7 +362,7 @@ def read_body(request: bytes) -> bytes:
     slot = int.from_bytes(request[128:130], "big")
     subslot = int.from_bytes(request[130:132], "big")
     index = int.from_bytes(request[134:136], "big")
-    record = pnio_record(index)
+    record = pnio_record(index, api, slot, subslot)
     iod = (
         (0x8009).to_bytes(2, "big")
         + (60).to_bytes(2, "big")
