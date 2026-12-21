@@ -610,14 +610,22 @@ mod tests {
         );
         server.await.unwrap();
 
-        // Connection refused after listener is dropped
+        // Connection refused after listener is dropped (Windows may retransmit
+        // loopback SYN past TIMEOUT before surfacing WSAECONNREFUSED).
         let closed_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let closed_address = closed_listener.local_addr().unwrap();
         drop(closed_listener);
-        assert_eq!(
-            tcp(closed_address, &active, false).await.unwrap_err(),
-            "MELSEC connection refused"
+        let closed_error = tcp(closed_address, &active, false).await.unwrap_err();
+        #[cfg(windows)]
+        assert!(
+            matches!(
+                closed_error.as_str(),
+                "MELSEC connection refused" | "MELSEC TCP request timed out"
+            ),
+            "unexpected closed-port error: {closed_error}"
         );
+        #[cfg(not(windows))]
+        assert_eq!(closed_error, "MELSEC connection refused");
 
         // Cancelled UDP returns Ok(None) without sending
         assert!(
