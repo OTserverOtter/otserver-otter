@@ -3532,12 +3532,17 @@ mod tests {
             .is_err()
         );
         for endpoint in [
+            "http://192.0.2.1:5000",
+            "tcp://192.0.2.1",
+            "tcp://not-an-ip:5000",
             "tcp://0.0.0.0:5000",
             "udp://224.0.0.1:5000",
             "tcp://240.0.0.1:5000",
             "tcp://255.255.255.255:5000",
+            "tcp://192.0.2.1:",
             "tcp://192.0.2.1:+5000",
             "tcp://192.0.2.1:00000",
+            "tcp://192.0.2.1:70000",
             "tcp://192.0.2.1:5000junk",
         ] {
             assert!(parse_melsec_endpoints(&[endpoint.into()], &expanded).is_err());
@@ -5185,6 +5190,175 @@ mod tests {
 
         assert!(export.scan.partial);
         assert!(export.scan.interface.addresses.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scan_probes_explicit_melsec_endpoint_and_logs_sweep_modes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Default)]
+        struct CaptureLogger(std::sync::Mutex<Vec<String>>);
+
+        impl LogOutput for CaptureLogger {
+            fn write(&self, message: String) {
+                self.0.lock().unwrap().push(message);
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 15];
+            stream.read_exact(&mut request).await.unwrap();
+            let mut reply = vec![0; 29];
+            reply[..7].copy_from_slice(&[0xd0, 0x00, 0x00, 0xff, 0xff, 0x03, 0x00]);
+            reply[7..9].copy_from_slice(&20_u16.to_le_bytes());
+            reply[11..27].copy_from_slice(b"Q02UCPU         ");
+            reply[27..29].copy_from_slice(&0x0263_u16.to_le_bytes());
+            stream.write_all(&reply).await.unwrap();
+        });
+
+        let output = std::env::temp_dir().join(format!("{}.json", Uuid::new_v4()));
+        let options = ScanOptions {
+            targets: vec![Ipv4Addr::LOCALHOST.to_string()],
+            interface: "lo".into(),
+            source_mac: "00:11:22:33:44:55".into(),
+            output: output.clone(),
+            protocols: no_protocols(),
+            allow_dcp_source: false,
+            self_report: false,
+            self_report_config: Default::default(),
+            snmp: Vec::new(),
+            opcua: protocols::OpcuaSettings::default(),
+            ads: protocols::AdsSettings::default(),
+            melsec: false,
+            melsec_endpoints: BTreeMap::from([(
+                Ipv4Addr::LOCALHOST,
+                protocols::MelsecEndpoint {
+                    port,
+                    transport: protocols::MelsecTransport::Tcp,
+                },
+            )]),
+            micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
+            upload: None,
+        };
+        let logger = CaptureLogger::default();
+        let cancelled = Arc::new(AtomicBool::new(false));
+
+        assert!(
+            !scan("MELSEC Custom", &options, &logger, &cancelled)
+                .await
+                .unwrap()
+        );
+        server.await.unwrap();
+        let export: ScanExport =
+            serde_json::from_slice(&tokio::fs::read(&output).await.unwrap()).unwrap();
+        tokio::fs::remove_file(&output).await.unwrap();
+
+        assert_eq!(export.unresolved.len(), 1);
+        assert_eq!(export.unresolved[0].source, Source::Melsec);
+        assert_eq!(export.unresolved[0].raw["modelName"], "Q02UCPU");
+        assert!(
+            logger
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("for 1 explicitly configured MELSEC target(s)"))
+        );
+
+        // Also exercise sweep logging with a multicast target (zero network probes)
+        let sweep_output = std::env::temp_dir().join(format!("{}.json", Uuid::new_v4()));
+        let sweep_options = ScanOptions {
+            targets: vec!["224.0.0.1".into()],
+            interface: "test-interface".into(),
+            source_mac: "00:11:22:33:44:55".into(),
+            output: sweep_output.clone(),
+            protocols: no_protocols(),
+            allow_dcp_source: false,
+            self_report: false,
+            self_report_config: Default::default(),
+            snmp: Vec::new(),
+            opcua: protocols::OpcuaSettings::default(),
+            ads: protocols::AdsSettings::default(),
+            melsec: true,
+            melsec_endpoints: BTreeMap::new(),
+            micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
+            upload: None,
+        };
+        let sweep_logger = CaptureLogger::default();
+        let _ = scan("MELSEC Sweep", &sweep_options, &sweep_logger, &cancelled)
+            .await
+            .unwrap();
+        let _ = tokio::fs::remove_file(&sweep_output).await;
+        assert!(
+            sweep_logger
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("across eligible targets"))
+        );
+
+        // Exercise both ARP-gated empty slice and default MELSEC endpoint slice in probe_protocols
+        let targets = BTreeSet::from([Ipv4Addr::LOCALHOST]);
+        let mut devices = Vec::new();
+        let mut unresolved = Vec::new();
+        let mut warnings = Vec::new();
+        let empty_selection = protocols::Selection {
+            s7: false,
+            enip: false,
+            io_link: false,
+            bacnet: false,
+            fins: false,
+            fox: false,
+            dnp3: false,
+            iec61850: false,
+            modbus_tcp: false,
+            netbios: false,
+            smb: false,
+            rpc: false,
+            http: false,
+            opcua: false,
+            ads: false,
+        };
+        let _ = probe_protocols(
+            "MELSEC ARP Gated",
+            &targets,
+            &mut devices,
+            &mut unresolved,
+            &mut warnings,
+            empty_selection,
+            &protocols::OpcuaSettings::default(),
+            &protocols::AdsSettings::default(),
+            true,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            true,
+            &CaptureLogger::default(),
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        let _ = probe_protocols(
+            "MELSEC Default",
+            &targets,
+            &mut devices,
+            &mut unresolved,
+            &mut warnings,
+            empty_selection,
+            &protocols::OpcuaSettings::default(),
+            &protocols::AdsSettings::default(),
+            true,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            false,
+            &CaptureLogger::default(),
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .await;
     }
 
     #[cfg(target_os = "linux")]

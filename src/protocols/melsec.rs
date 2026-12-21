@@ -302,6 +302,11 @@ mod tests {
         let mut documented_q = response();
         documented_q[27..29].copy_from_slice(&0x0263_u16.to_le_bytes());
         assert_eq!(parse(&documented_q).unwrap().family, Some("MELSEC-Q"));
+        let mut documented_l = response();
+        documented_l[11..27].fill(b' ');
+        documented_l[11..17].copy_from_slice(b"L02CPU");
+        documented_l[27..29].copy_from_slice(&0x0541_u16.to_le_bytes());
+        assert_eq!(parse(&documented_l).unwrap().family, Some("MELSEC-L"));
         let mut documented_r = response();
         documented_r[11..19].copy_from_slice(b"R08ENCPU");
         documented_r[27..29].copy_from_slice(&0x4806_u16.to_le_bytes());
@@ -309,6 +314,7 @@ mod tests {
         assert_eq!(parsed.model.as_deref(), Some("R08ENCPU"));
         assert_eq!(parsed.family, Some("MELSEC iQ-R"));
 
+        assert!(parse(&response()[..10]).is_err());
         let mut invalid = response();
         invalid[4] ^= 1;
         assert!(parse(&invalid).is_err());
@@ -318,6 +324,17 @@ mod tests {
         invalid = response();
         invalid[11..27].fill(b' ');
         assert!(parse(&invalid).is_err());
+        invalid = response();
+        invalid[11] = 0x80;
+        assert!(parse(&invalid).is_err());
+        let mut wrong_success_len = response();
+        wrong_success_len[7..9].copy_from_slice(&ERROR_DATA_LENGTH.to_le_bytes());
+        wrong_success_len.truncate(RESPONSE_HEADER_SIZE + ERROR_DATA_LENGTH as usize);
+        assert!(parse(&wrong_success_len).is_err());
+
+        let mut wrong_error_len = response();
+        wrong_error_len[9..11].copy_from_slice(&0xc051_u16.to_le_bytes());
+        assert!(parse(&wrong_error_len).is_err());
 
         let mut rejected = response();
         rejected[9..11].copy_from_slice(&0xc051_u16.to_le_bytes());
@@ -392,5 +409,260 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    fn error_response(end_code: u16) -> Vec<u8> {
+        let mut response = vec![0; RESPONSE_HEADER_SIZE + ERROR_DATA_LENGTH as usize];
+        response[..7].copy_from_slice(&RESPONSE_ROUTE);
+        response[7..9].copy_from_slice(&ERROR_DATA_LENGTH.to_le_bytes());
+        response[9..11].copy_from_slice(&end_code.to_le_bytes());
+        response[11..20].copy_from_slice(&[0, 0xff, 0xff, 0x03, 0, 1, 1, 0, 0]);
+        response
+    }
+
+    #[test]
+    fn connection_error_maps_io_kinds() {
+        assert_eq!(
+            connection_error(ErrorKind::ConnectionRefused),
+            "MELSEC connection refused"
+        );
+        assert_eq!(
+            connection_error(ErrorKind::ConnectionReset),
+            "MELSEC peer closed connection"
+        );
+        assert_eq!(
+            connection_error(ErrorKind::UnexpectedEof),
+            "MELSEC peer closed connection"
+        );
+        assert_eq!(
+            connection_error(ErrorKind::InvalidData),
+            "MELSEC UDP response was oversized or rejected"
+        );
+        assert_eq!(
+            connection_error(ErrorKind::BrokenPipe),
+            "MELSEC connection failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_covers_tcp_success_error_warning_empty_and_udp_paths() {
+        let tcp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let tcp_port = tcp_listener.local_addr().unwrap().port();
+        let tcp_server = tokio::spawn(async move {
+            // 1. Successful documented Q model
+            let (mut stream, _) = tcp_listener.accept().await.unwrap();
+            stream.read_exact(&mut [0; REQUEST.len()]).await.unwrap();
+            let mut reply = response();
+            reply[27..29].copy_from_slice(&0x0263_u16.to_le_bytes());
+            stream.write_all(&reply).await.unwrap();
+            drop(stream);
+
+            // 2. Non-zero end code -> warning, no model/vendor/family
+            let (mut stream, _) = tcp_listener.accept().await.unwrap();
+            stream.read_exact(&mut [0; REQUEST.len()]).await.unwrap();
+            stream.write_all(&error_response(0xc051)).await.unwrap();
+            drop(stream);
+
+            // 3. Peer closes immediately -> Ok(None)
+            let (mut stream, _) = tcp_listener.accept().await.unwrap();
+            stream.read_exact(&mut [0; REQUEST.len()]).await.unwrap();
+            drop(stream);
+        });
+
+        let endpoint = MelsecEndpoint {
+            port: tcp_port,
+            transport: MelsecTransport::Tcp,
+        };
+        let cancelled = AtomicBool::new(false);
+
+        let finding = probe(Ipv4Addr::LOCALHOST, endpoint, &cancelled, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(finding.source, Source::Melsec);
+        assert_eq!(finding.raw["transport"], "tcp");
+        assert_eq!(finding.raw["modelName"], "Q02UCPU");
+        assert_eq!(finding.raw["modelCode"], "0263");
+        assert_eq!(finding.raw["vendor"], "Mitsubishi Electric");
+        assert_eq!(finding.raw["family"], "MELSEC-Q");
+        assert_eq!(finding.raw["endCode"], "0000");
+        assert!(finding.warnings.is_empty());
+        assert_eq!(finding.ports[0].key, format!("tcp:{tcp_port}"));
+
+        let error_finding = probe(Ipv4Addr::LOCALHOST, endpoint, &cancelled, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(error_finding.raw["endCode"], "C051");
+        assert!(error_finding.raw["modelName"].is_null());
+        assert!(error_finding.raw["vendor"].is_null());
+        assert_eq!(
+            error_finding.warnings,
+            vec!["MELSEC SLMP Read Type Name returned end code C051."]
+        );
+
+        assert!(
+            probe(Ipv4Addr::LOCALHOST, endpoint, &cancelled, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        tcp_server.await.unwrap();
+
+        // UDP success + UDP candidate unrelated reply
+        let udp_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let udp_port = udp_socket.local_addr().unwrap().port();
+        let udp_server = tokio::spawn(async move {
+            let mut request = [0; REQUEST.len()];
+            let (len, peer) = udp_socket.recv_from(&mut request).await.unwrap();
+            assert_eq!(len, REQUEST.len());
+            assert_eq!(request, REQUEST);
+            let mut reply = response();
+            reply[11..27].fill(b' ');
+            reply[11..17].copy_from_slice(b"L02CPU");
+            reply[27..29].copy_from_slice(&0x0541_u16.to_le_bytes());
+            udp_socket.send_to(&reply, peer).await.unwrap();
+
+            let (_, peer) = udp_socket.recv_from(&mut request).await.unwrap();
+            udp_socket.send_to(b"NOT-SLMP", peer).await.unwrap();
+        });
+
+        let udp_endpoint = MelsecEndpoint {
+            port: udp_port,
+            transport: MelsecTransport::Udp,
+        };
+        let udp_finding = probe(Ipv4Addr::LOCALHOST, udp_endpoint, &cancelled, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(udp_finding.raw["transport"], "udp");
+        assert_eq!(udp_finding.raw["modelName"], "L02CPU");
+        assert_eq!(udp_finding.raw["family"], "MELSEC-L");
+        assert_eq!(udp_finding.ports[0].key, format!("udp:{udp_port}"));
+
+        assert!(
+            probe(Ipv4Addr::LOCALHOST, udp_endpoint, &cancelled, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        udp_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_and_udp_error_truncation_length_trailing_and_cancelled_paths() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // 1. Cancelled right after connect -> client closes without writing
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+
+            // 2. Truncated after confirmed route
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.read_exact(&mut [0; REQUEST.len()]).await.unwrap();
+            stream.write_all(&RESPONSE_ROUTE).await.unwrap();
+            drop(stream);
+
+            // 3. Partial route prefix closed in candidate mode -> Ok(None)
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.read_exact(&mut [0; REQUEST.len()]).await.unwrap();
+            stream.write_all(&RESPONSE_ROUTE[..3]).await.unwrap();
+            drop(stream);
+
+            // 4. Invalid declared data length
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.read_exact(&mut [0; REQUEST.len()]).await.unwrap();
+            let mut bad_len = vec![0; RESPONSE_HEADER_SIZE];
+            bad_len[..7].copy_from_slice(&RESPONSE_ROUTE);
+            bad_len[7..9].copy_from_slice(&5_u16.to_le_bytes());
+            stream.write_all(&bad_len).await.unwrap();
+            drop(stream);
+
+            // 5. Trailing data beyond declared length
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.read_exact(&mut [0; REQUEST.len()]).await.unwrap();
+            let mut trailing = error_response(0xc051);
+            trailing.push(0x99);
+            stream.write_all(&trailing).await.unwrap();
+            drop(stream);
+        });
+
+        let active = AtomicBool::new(false);
+        assert!(
+            tcp(address, &AtomicBool::new(true), false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            tcp(address, &active, false).await.unwrap_err(),
+            "MELSEC TCP response was truncated"
+        );
+        assert!(tcp(address, &active, true).await.unwrap().is_none());
+        assert_eq!(
+            tcp(address, &active, false).await.unwrap_err(),
+            "MELSEC TCP response length was invalid"
+        );
+        assert_eq!(
+            tcp(address, &active, false).await.unwrap_err(),
+            "MELSEC TCP response contained unexpected trailing data"
+        );
+        server.await.unwrap();
+
+        // Connection refused after listener is dropped
+        let closed_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let closed_address = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        assert_eq!(
+            tcp(closed_address, &active, false).await.unwrap_err(),
+            "MELSEC connection refused"
+        );
+
+        // Cancelled UDP returns Ok(None) without sending
+        assert!(
+            udp(closed_address, &AtomicBool::new(true))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_and_udp_timeout_paths_report_expected_results() {
+        let silent_tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let silent_tcp_addr = silent_tcp.local_addr().unwrap();
+        let partial_tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let partial_tcp_addr = partial_tcp.local_addr().unwrap();
+        let _silent_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let silent_udp_addr = _silent_udp.local_addr().unwrap();
+
+        let silent_server = tokio::spawn(async move {
+            let (mut stream, _) = silent_tcp.accept().await.unwrap();
+            stream.read_exact(&mut [0; REQUEST.len()]).await.unwrap();
+            let _ = stream.read(&mut [0; 1]).await;
+        });
+        let partial_server = tokio::spawn(async move {
+            let (mut stream, _) = partial_tcp.accept().await.unwrap();
+            stream.read_exact(&mut [0; REQUEST.len()]).await.unwrap();
+            stream.write_all(&RESPONSE_ROUTE).await.unwrap();
+            let _ = stream.read(&mut [0; 1]).await;
+        });
+
+        let active = AtomicBool::new(false);
+        let (silent_res, partial_res, udp_res) = tokio::join!(
+            tcp(silent_tcp_addr, &active, false),
+            tcp(partial_tcp_addr, &active, false),
+            udp(silent_udp_addr, &active),
+        );
+        assert_eq!(silent_res.unwrap_err(), "MELSEC TCP request timed out");
+        assert_eq!(
+            partial_res.unwrap_err(),
+            "MELSEC TCP response was incomplete at the deadline"
+        );
+        assert!(udp_res.unwrap().is_none());
+
+        silent_server.await.unwrap();
+        partial_server.await.unwrap();
     }
 }

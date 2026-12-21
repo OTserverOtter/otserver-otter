@@ -762,6 +762,7 @@ mod tests {
         let restored: ScanExport = serde_json::from_value(value).unwrap();
         let observation = &restored.unresolved[0];
         assert_eq!(observation.source, Source::Melsec);
+        assert_eq!(Source::Melsec.label(), "melsec");
         assert_eq!(observation.raw["modelCode"], "4801");
         assert!(!observation.fields.contains_key("serialNumber"));
         assert!(observation.raw.get("serialClaim").is_none());
