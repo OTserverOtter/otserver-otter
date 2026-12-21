@@ -15,5 +15,9 @@ micro-otter/*
 !micro-otter/contracts/
 !micro-otter/contracts/**
 !lab/
+!lab/requirements-discovery.txt
+!lab/requirements-melsec.txt
 !lab/verify.py
+!lab/verify_cdp.py
+!lab/verify_micro_otter.py
 !lab/controller_verify.py

@@ -96,6 +96,7 @@ pub enum Source {
     Https,
     Iec61850,
     Lldp,
+    Melsec,
     MicroOtter,
     ModbusTcp,
     Netbios,
@@ -123,6 +124,7 @@ impl Source {
             Self::Https => "https",
             Self::Iec61850 => "iec61850",
             Self::Lldp => "lldp",
+            Self::Melsec => "melsec",
             Self::MicroOtter => "micro-otter",
             Self::ModbusTcp => "modbus-tcp",
             Self::Netbios => "netbios",
@@ -737,6 +739,32 @@ mod tests {
         );
         let restored: ScanExport = serde_json::from_value(value).unwrap();
         assert_eq!(restored.unresolved[0].source, Source::SelfReport);
+    }
+
+    #[test]
+    fn melsec_observation_roundtrips_with_the_canonical_source_without_identity_claims() {
+        let mut scan = export(vec![]);
+        scan.unresolved.push(Observation {
+            source: Source::Melsec,
+            fields: BTreeMap::from([("protocols".into(), json!(["melsec"]))]),
+            raw: json!({
+                "protocol": "melsec",
+                "modelScope": "destination-module",
+                "modelName": "R08CPU",
+                "modelCode": "4801",
+                "family": "MELSEC iQ-R"
+            }),
+            ..observation()
+        });
+        validate(&scan).unwrap();
+        let value = serde_json::to_value(scan).unwrap();
+        assert_eq!(value["unresolved"][0]["source"], "melsec");
+        let restored: ScanExport = serde_json::from_value(value).unwrap();
+        let observation = &restored.unresolved[0];
+        assert_eq!(observation.source, Source::Melsec);
+        assert_eq!(observation.raw["modelCode"], "4801");
+        assert!(!observation.fields.contains_key("serialNumber"));
+        assert!(observation.raw.get("serialClaim").is_none());
     }
 
     #[test]

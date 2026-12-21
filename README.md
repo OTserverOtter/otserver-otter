@@ -4,7 +4,7 @@
 
 ### Read-only OT discovery for the [OTserver inventory](https://github.com/OTserverOtter/OTserver)
 
-Native ARP · PROFINET DCP · S7 · EtherNet/IP · BACnet · FINS · Beckhoff ADS · Fox · DNP3 · IEC 61850 · Modbus TCP · Micro-Otter · NetBIOS · SMB · RPC · HTTP/HTTPS · OPC UA · SNMP · LLDP · CDP
+Native ARP · PROFINET DCP · S7 · EtherNet/IP · BACnet · FINS · Beckhoff ADS · Fox · DNP3 · IEC 61850 · Modbus TCP · MELSEC · Micro-Otter · NetBIOS · SMB · RPC · HTTP/HTTPS · OPC UA · SNMP · LLDP · CDP
 
 [![Website](https://img.shields.io/badge/otserver.org-111111?logo=firefoxbrowser&logoColor=white)](https://otserver.org)
 [![codecov](https://codecov.io/gh/OTserverOtter/OTserver-otter/graph/badge.svg)](https://codecov.io/gh/OTserverOtter/OTserver-otter)
@@ -27,8 +27,8 @@ managed scanner.
 ## What it discovers
 
 Otter uses ARP, PROFINET, S7, EtherNet/IP, BACnet, Omron FINS, Beckhoff ADS, Niagara Fox, DNP3,
-IEC 61850, Modbus TCP, Micro-Otter, NetBIOS, SMB, RPC, HTTP/HTTPS, OPC UA, SNMP, LLDP, and CDP to collect identity and network
-evidence.
+IEC 61850, Modbus TCP, Mitsubishi MELSEC, Micro-Otter, NetBIOS, SMB, RPC, HTTP/HTTPS, OPC UA,
+SNMP, LLDP, and CDP to collect identity and network evidence.
 
 Discovery uses fixed, read-only requests. Otter does not change device configuration, run exploits,
 or perform active vulnerability checks. Only scan networks you own or are authorized to assess.
@@ -44,6 +44,26 @@ PROFINET record reads use read-only DCE/RPC implicit reads after DCP discovery. 
 identity, device-level diagnosis and maintenance evidence, and DAP port link/statistics evidence.
 Use `--disable-pn-epm` or `disablePnEpm` to skip PNIO EPM and record reads while keeping DCP enabled.
 Optional diagnosis and port records that a device does not expose are informational, not scan failures.
+
+### Mitsubishi MELSEC
+
+MELSEC discovery is enabled by default, like the other native probes. Otter checks TCP and UDP
+ports 5000, 5001, 5002, 1025, and 1026 on each eligible scan target.
+
+For a PLC on a custom listener, set `--melsec-endpoint tcp://192.168.10.20:6000` or
+`"melsecEndpoints": ["tcp://192.168.10.20:6000"]`. This replaces the candidate ports for that IP.
+Use `--disable-melsec` (alias `--no-melsec`), `"noMelsec": true`, or the GUI's MELSEC toggle
+to disable probing while retaining saved endpoints.
+Managed sweeps require `melsec-sweep-v1`; managed explicit-only probes require `melsec-v1`.
+
+Otter sends one binary 3E [Read Type Name request](https://dl.mitsubishielectric.com/dl/fa/document/manual/plc/sh080956eng/sh080956engn.pdf)
+per candidate listener using SLMP's directly connected station route. Each valid reply is
+recorded separately. The observation records the destination module's
+model and model code, with manufacturer and family for model/code pairs Otter recognizes. This
+evidence does not overwrite the physical asset's model or manufacturer.
+It does not listen for MELSEC traffic, try other formats or routes, or infer
+serial number, firmware, or module inventory. With ARP enabled, the IP must have an unambiguous
+discovered MAC. A missing reply does not rule out a MELSEC device.
 
 ### Host self-report and Micro-Otter endpoint inventory
 

@@ -6,16 +6,27 @@ RUN apt-get update \
     && curl -LfsS "https://github.com/EIPStackGroup/OpENer/archive/${OPENER_COMMIT}.tar.gz" -o /tmp/opener.tar.gz \
     && echo "${OPENER_SHA256}  /tmp/opener.tar.gz" | sha256sum -c - \
     && mkdir /src \
-    && tar -xzf /tmp/opener.tar.gz --strip-components=1 -C /src \
+    && tar -xzf /tmp/opener.tar.gz --strip-components=1 -C /src
+
+ARG SIG200=0
+COPY devices/sig200-port-status.h /tmp/
+RUN vendor=1 product=65001 name="OT Lab EtherNet-IP Adapter" \
+    && if [ "$SIG200" = 1 ]; then \
+      vendor=808; product=16640; name=SIG200; \
+      sample=/src/source/src/ports/POSIX/sample_application; \
+      cp /tmp/sig200-port-status.h "$sample/"; \
+      sed -i '/^EipStatus ApplicationInitialization(void) {/i #include "sig200-port-status.h"' "$sample/sampleapplication.c"; \
+      sed -i '/^EipStatus ApplicationInitialization(void) {/a\  if (InitializeSig200PortStatus() != kEipStatusOk) { return kEipStatusError; }' "$sample/sampleapplication.c"; \
+    fi \
     && cmake -S /src/source -B /build \
       -DOpENer_PLATFORM=POSIX \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_FLAGS=-fcommon \
       -DBUILD_SHARED_LIBS=OFF \
-      -DOpENer_Device_Config_Vendor_Id=1 \
+      -DOpENer_Device_Config_Vendor_Id="$vendor" \
       -DOpENer_Device_Config_Device_Type=12 \
-      -DOpENer_Device_Config_Product_Code=65001 \
-      -DOpENer_Device_Config_Device_Name="OT Lab EtherNet-IP Adapter" \
+      -DOpENer_Device_Config_Product_Code="$product" \
+      -DOpENer_Device_Config_Device_Name="$name" \
     && cmake --build /build --parallel 2
 
 FROM debian:bookworm-slim

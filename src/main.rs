@@ -122,6 +122,13 @@ pub struct ScanArgs {
     pub no_iec61850: bool,
     #[arg(long)]
     pub no_modbus_tcp: bool,
+    /// Custom MELSEC listener for one configured target (up to 32 targets),
+    /// e.g. tcp://192.0.2.10:5000 or udp://192.0.2.10:5000.
+    #[arg(long = "melsec-endpoint", value_name = "ENDPOINT")]
+    pub melsec_endpoints: Vec<String>,
+    /// Disable MELSEC Read Type Name discovery.
+    #[arg(long = "disable-melsec", visible_alias = "no-melsec")]
+    pub no_melsec: bool,
     #[arg(long)]
     pub no_netbios: bool,
     #[arg(long)]
@@ -269,6 +276,12 @@ pub struct ScannerConfig {
     pub no_iec61850: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_modbus_tcp: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub melsec_endpoints: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub melsec: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_melsec: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_netbios: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -420,6 +433,8 @@ pub struct ScanOptions {
     pub snmp: Vec<snmp::Settings>,
     pub opcua: otserver_otter::protocols::OpcuaSettings,
     pub ads: otserver_otter::protocols::AdsSettings,
+    pub melsec: bool,
+    pub melsec_endpoints: BTreeMap<std::net::Ipv4Addr, otserver_otter::protocols::MelsecEndpoint>,
     pub micro_otter: otserver_otter::micro_otter::ProbeSettings,
     pub upload: Option<UploadOptions>,
 }
@@ -931,7 +946,20 @@ pub fn resolve_scan(
     }
     // Fail bad target syntax before the scan starts, so it becomes a per-config
     // failure instead of an export-less mid-scan error.
-    discovery::expand_targets(&targets)?;
+    let expanded_targets = discovery::expand_targets(&targets)?;
+    let melsec_values = if args.melsec_endpoints.is_empty() {
+        config.melsec_endpoints.as_deref().unwrap_or_default()
+    } else {
+        &args.melsec_endpoints
+    };
+    let melsec_disabled =
+        no_native_protocols || args.no_melsec || config.no_melsec.unwrap_or(false);
+    let melsec = !melsec_disabled && config.melsec.unwrap_or(true);
+    let melsec_endpoints = if melsec_disabled {
+        BTreeMap::new()
+    } else {
+        parse_melsec_endpoints(melsec_values, &expanded_targets)?
+    };
 
     let interface = nonempty(args.interface.or(config.interface), "interface")?;
     let source_mac = nonempty(args.source_mac.or(config.source_mac), "sourceMac")?;
@@ -985,9 +1013,61 @@ pub fn resolve_scan(
             .unwrap_or_else(|| vec![snmp::Settings::default()]),
         opcua,
         ads,
+        melsec,
+        melsec_endpoints,
         micro_otter,
         upload,
     })
+}
+
+fn parse_melsec_endpoints(
+    values: &[String],
+    targets: &[std::net::Ipv4Addr],
+) -> Result<BTreeMap<std::net::Ipv4Addr, otserver_otter::protocols::MelsecEndpoint>, String> {
+    use otserver_otter::protocols::{MelsecEndpoint, MelsecTransport};
+
+    if values.len() > 32 {
+        return Err("At most 32 MELSEC endpoints may be configured.".into());
+    }
+    let mut endpoints = BTreeMap::new();
+    for value in values {
+        let (transport, rest) = if let Some(rest) = value.strip_prefix("tcp://") {
+            (MelsecTransport::Tcp, rest)
+        } else if let Some(rest) = value.strip_prefix("udp://") {
+            (MelsecTransport::Udp, rest)
+        } else {
+            return Err(
+                "Invalid MELSEC endpoint: expected tcp://IPv4:PORT or udp://IPv4:PORT.".into(),
+            );
+        };
+        let (ip, port) = rest
+            .split_once(':')
+            .ok_or_else(|| "Invalid MELSEC endpoint: expected IPv4:PORT.".to_owned())?;
+        let ip = ip
+            .parse::<std::net::Ipv4Addr>()
+            .map_err(|_| "Invalid MELSEC endpoint: expected an IPv4 address.".to_owned())?;
+        if ip.is_unspecified() || ip.octets()[0] >= 224 {
+            return Err("Invalid MELSEC endpoint address: use a unicast IPv4 address.".into());
+        }
+        if port.is_empty() || port.len() > 5 || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("Invalid MELSEC endpoint port: expected 1-5 ASCII digits.".into());
+        }
+        let port = port
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| "Invalid MELSEC endpoint port: expected 1-65535.".to_owned())?;
+        if !targets.contains(&ip) {
+            return Err("MELSEC endpoint is outside the configured targets.".into());
+        }
+        if endpoints
+            .insert(ip, MelsecEndpoint { port, transport })
+            .is_some()
+        {
+            return Err("Only one MELSEC endpoint may be configured per IPv4 address.".into());
+        }
+    }
+    Ok(endpoints)
 }
 
 fn micro_otter_probe_settings(
@@ -1751,10 +1831,32 @@ async fn scan_with_cdp_capture(
         opcua: options.protocols.opcua,
         ads: options.protocols.ads,
     };
-    if native_selection.any() && !cancelled.load(Ordering::Relaxed) {
+    let interface_prefixes = if options.melsec || !options.melsec_endpoints.is_empty() {
+        profinet::interface_ipv4_prefixes(&options.interface).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let melsec_broadcasts = melsec_directed_broadcasts(&options.targets, &interface_prefixes);
+    if (native_selection.any() || options.melsec || !options.melsec_endpoints.is_empty())
+        && !cancelled.load(Ordering::Relaxed)
+    {
+        let mut labels = native_selection.labels();
+        if options.melsec || !options.melsec_endpoints.is_empty() {
+            labels.push("MELSEC Read Type Name");
+        }
         logger.log(format!(
-            "Probing native protocols ({})...",
-            native_selection.labels().join(", ")
+            "Probing native protocols ({}){}...",
+            labels.join(", "),
+            if !options.melsec && options.melsec_endpoints.is_empty() {
+                String::new()
+            } else if options.melsec {
+                " across eligible targets".into()
+            } else {
+                format!(
+                    " for {} explicitly configured MELSEC target(s)",
+                    options.melsec_endpoints.len()
+                )
+            }
         ));
         protocol_failed |= probe_protocols(
             configuration,
@@ -1765,6 +1867,10 @@ async fn scan_with_cdp_capture(
             native_selection,
             &options.opcua,
             &options.ads,
+            options.melsec,
+            &options.melsec_endpoints,
+            &melsec_broadcasts,
+            options.protocols.arp,
             logger,
             cancelled,
         )
@@ -2560,13 +2666,21 @@ async fn probe_protocols(
     selection: protocols::Selection,
     opcua: &otserver_otter::protocols::OpcuaSettings,
     ads: &otserver_otter::protocols::AdsSettings,
+    melsec_enabled: bool,
+    melsec_endpoints: &BTreeMap<Ipv4Addr, otserver_otter::protocols::MelsecEndpoint>,
+    melsec_broadcasts: &BTreeSet<Ipv4Addr>,
+    arp_enabled: bool,
     logger: &dyn LogOutput,
     cancelled: &Arc<AtomicBool>,
 ) -> bool {
     let identities = unique_ip_identities(devices);
     let mut tasks = tokio::task::JoinSet::new();
     let mut failed = false;
-    for &ip in targets {
+    let target_ips = targets.iter().copied().filter(|ip| {
+        selection.any()
+            || should_probe_melsec(*ip, melsec_enabled, melsec_endpoints, melsec_broadcasts)
+    });
+    for ip in target_ips {
         if cancelled.load(Ordering::Relaxed) {
             break;
         }
@@ -2578,17 +2692,32 @@ async fn probe_protocols(
             failed |= apply_probe(configuration, devices, unresolved, warnings, logger, result);
         }
         let mac = identities.get(&ip.to_string()).cloned();
+        let melsec_endpoint = melsec_endpoints.get(&ip).copied();
+        let melsec_allowed = !melsec_broadcasts.contains(&ip);
+        let melsec_default = melsec_allowed
+            && melsec_uses_default_endpoints(ip, melsec_enabled, melsec_endpoint)
+            && (!arp_enabled || mac.is_some());
+        let melsec_custom =
+            melsec_allowed && melsec_endpoint.is_some() && (!arp_enabled || mac.is_some());
         let opcua = opcua.clone();
         let ads = ads.clone();
         let cancellation = Arc::clone(cancelled);
         tasks.spawn(async move {
-            let result = protocols::scan_with_cancellation(
+            let melsec_endpoints = if melsec_default {
+                &protocols::MELSEC_DEFAULT_ENDPOINTS[..]
+            } else if melsec_custom {
+                std::slice::from_ref(melsec_endpoint.as_ref().unwrap())
+            } else {
+                &[]
+            };
+            let result = protocols::scan_with_melsec_endpoints(
                 ip,
                 mac.as_deref(),
                 selection,
                 &opcua,
                 &ads,
                 &cancellation,
+                melsec_endpoints,
             )
             .await;
             (ip, mac, result)
@@ -2599,6 +2728,45 @@ async fn probe_protocols(
     })
     .await;
     failed
+}
+
+fn should_probe_melsec(
+    ip: Ipv4Addr,
+    enabled: bool,
+    custom: &BTreeMap<Ipv4Addr, protocols::MelsecEndpoint>,
+    broadcasts: &BTreeSet<Ipv4Addr>,
+) -> bool {
+    !broadcasts.contains(&ip)
+        && ((enabled && protocols::melsec_unicast(ip)) || custom.contains_key(&ip))
+}
+
+fn melsec_directed_broadcasts(
+    targets: &[String],
+    interface_prefixes: &[String],
+) -> BTreeSet<Ipv4Addr> {
+    targets
+        .iter()
+        .chain(interface_prefixes)
+        .filter_map(|target| {
+            let (address, prefix) = target.split_once('/')?;
+            let address = address.parse::<Ipv4Addr>().ok()?;
+            let prefix = prefix.parse::<u8>().ok().filter(|prefix| *prefix < 31)?;
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            Some(Ipv4Addr::from((u32::from(address) & mask) | !mask))
+        })
+        .collect()
+}
+
+fn melsec_uses_default_endpoints(
+    ip: Ipv4Addr,
+    enabled: bool,
+    custom: Option<protocols::MelsecEndpoint>,
+) -> bool {
+    enabled && protocols::melsec_unicast(ip) && custom.is_none()
 }
 
 fn ip_probe_targets(
@@ -3333,6 +3501,210 @@ mod tests {
         }
     }
 
+    #[test]
+    fn melsec_endpoints_are_explicit_bounded_and_target_scoped() {
+        let targets = ["192.0.2.0/30".to_owned()];
+        let expanded = discovery::expand_targets(&targets).unwrap();
+        let endpoints = parse_melsec_endpoints(
+            &[
+                "tcp://192.0.2.1:5000".to_owned(),
+                "udp://192.0.2.2:5001".to_owned(),
+            ],
+            &expanded,
+        )
+        .unwrap();
+        assert_eq!(endpoints.len(), 2);
+        assert_eq!(
+            endpoints[&"192.0.2.2".parse().unwrap()].transport,
+            protocols::MelsecTransport::Udp
+        );
+        assert!(
+            parse_melsec_endpoints(&["tcp://198.51.100.1:5000".to_owned()], &expanded).is_err()
+        );
+        assert!(
+            parse_melsec_endpoints(
+                &[
+                    "tcp://192.0.2.1:5000".to_owned(),
+                    "udp://192.0.2.1:5001".to_owned()
+                ],
+                &expanded
+            )
+            .is_err()
+        );
+        for endpoint in [
+            "tcp://0.0.0.0:5000",
+            "udp://224.0.0.1:5000",
+            "tcp://240.0.0.1:5000",
+            "tcp://255.255.255.255:5000",
+            "tcp://192.0.2.1:+5000",
+            "tcp://192.0.2.1:00000",
+            "tcp://192.0.2.1:5000junk",
+        ] {
+            assert!(parse_melsec_endpoints(&[endpoint.into()], &expanded).is_err());
+        }
+        assert!(
+            parse_melsec_endpoints(
+                &(0..33)
+                    .map(|index| format!("tcp://192.0.2.{}:5000", index % 4))
+                    .collect::<Vec<_>>(),
+                &expanded
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn melsec_config_and_cli_endpoints_respect_legacy_disable() {
+        let mut config = complete_config("Test", "192.0.2.1", "test.json");
+        config.melsec = Some(false);
+        config.melsec_endpoints = Some(vec!["tcp://192.0.2.1:5000".into()]);
+        let options = resolve_scan(args(), config.clone(), None).unwrap();
+        assert!(!options.melsec);
+        assert_eq!(options.melsec_endpoints.len(), 1);
+        assert!(
+            resolve_scan(
+                args(),
+                complete_config("Test", "192.0.2.1", "test.json"),
+                None
+            )
+            .unwrap()
+            .melsec
+        );
+
+        config.no_protocols = Some(true);
+        let options = resolve_scan(args(), config, None).unwrap();
+        assert!(options.melsec_endpoints.is_empty());
+
+        let mut config = complete_config("Test", "192.0.2.1", "test.json");
+        config.melsec_endpoints = Some(vec!["tcp://192.0.2.1:5000".into()]);
+        config.no_melsec = Some(true);
+        assert!(
+            resolve_scan(args(), config, None)
+                .unwrap()
+                .melsec_endpoints
+                .is_empty()
+        );
+
+        let options = resolve_scan(
+            args(),
+            complete_config("Test", "192.0.2.1", "test.json"),
+            None,
+        )
+        .unwrap();
+        assert!(options.melsec);
+
+        let mut config = complete_config("Test", "192.0.2.1", "test.json");
+        config.melsec = Some(true);
+        assert!(resolve_scan(args(), config, None).unwrap().melsec);
+
+        let mut cli = args();
+        cli.no_melsec = true;
+        cli.melsec_endpoints = vec!["tcp://192.0.2.1:5000".into()];
+        let options =
+            resolve_scan(cli, complete_config("Test", "192.0.2.1", "test.json"), None).unwrap();
+        assert!(!options.melsec);
+        assert!(options.melsec_endpoints.is_empty());
+
+        let mut cli = args();
+        cli.melsec_endpoints = vec!["udp://192.0.2.1:5001".into()];
+        let options =
+            resolve_scan(cli, complete_config("Test", "192.0.2.1", "test.json"), None).unwrap();
+        assert_eq!(options.melsec_endpoints.len(), 1);
+        assert_eq!(
+            options.melsec_endpoints[&"192.0.2.1".parse().unwrap()].transport,
+            protocols::MelsecTransport::Udp
+        );
+    }
+
+    #[test]
+    fn melsec_sweep_uses_defaults_for_all_unicast_targets_and_custom_replaces_defaults() {
+        let targets = [
+            "192.0.2.1".parse().unwrap(),
+            "192.0.2.2".parse().unwrap(),
+            "0.0.0.0".parse().unwrap(),
+            "224.0.0.1".parse().unwrap(),
+            "255.255.255.255".parse().unwrap(),
+        ];
+        let custom = BTreeMap::from([(
+            "192.0.2.2".parse().unwrap(),
+            protocols::MelsecEndpoint {
+                port: 4321,
+                transport: protocols::MelsecTransport::Udp,
+            },
+        )]);
+        let no_broadcasts = BTreeSet::new();
+        let eligible = targets
+            .into_iter()
+            .filter(|ip| should_probe_melsec(*ip, true, &custom, &no_broadcasts))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            eligible,
+            BTreeSet::from(["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()])
+        );
+        assert_eq!(protocols::MELSEC_DEFAULT_ENDPOINTS.len(), 10);
+        assert!(melsec_uses_default_endpoints(
+            "192.0.2.1".parse().unwrap(),
+            true,
+            None
+        ));
+        assert!(!melsec_uses_default_endpoints(
+            "192.0.2.2".parse().unwrap(),
+            true,
+            custom.get(&"192.0.2.2".parse().unwrap()).copied()
+        ));
+        assert!(!should_probe_melsec(
+            "192.0.2.1".parse().unwrap(),
+            false,
+            &BTreeMap::new(),
+            &no_broadcasts,
+        ));
+        assert!(should_probe_melsec(
+            "192.0.2.2".parse().unwrap(),
+            false,
+            &custom,
+            &no_broadcasts,
+        ));
+    }
+
+    #[test]
+    fn melsec_excludes_known_cidr_broadcasts_even_when_listed_separately() {
+        let target_scopes = vec![
+            "127.0.0.76/30".into(),
+            "127.0.0.79".into(),
+            "192.0.2.0/31".into(),
+            "192.0.2.1/32".into(),
+        ];
+        let broadcasts = melsec_directed_broadcasts(&target_scopes, &[]);
+        let custom = BTreeMap::from([(
+            "127.0.0.79".parse().unwrap(),
+            protocols::MelsecEndpoint {
+                port: 4321,
+                transport: protocols::MelsecTransport::Udp,
+            },
+        )]);
+        assert!(broadcasts.contains(&"127.0.0.79".parse().unwrap()));
+        assert!(!should_probe_melsec(
+            "127.0.0.79".parse().unwrap(),
+            true,
+            &custom,
+            &broadcasts
+        ));
+        for target in ["192.0.2.0", "192.0.2.1"] {
+            let ip = target.parse().unwrap();
+            assert!(!broadcasts.contains(&ip));
+            assert!(should_probe_melsec(ip, true, &BTreeMap::new(), &broadcasts));
+        }
+
+        let interface_prefixes = vec!["10.1.2.0/24".into()];
+        assert!(
+            melsec_directed_broadcasts(&[], &interface_prefixes)
+                .contains(&"10.1.2.255".parse().unwrap())
+        );
+        assert!(
+            melsec_directed_broadcasts(&[], &["0.0.0.0/0".into()]).contains(&Ipv4Addr::BROADCAST)
+        );
+    }
+
     fn no_protocols() -> ProtocolOptions {
         ProtocolOptions {
             arp: false,
@@ -3543,6 +3915,9 @@ mod tests {
             no_dnp3: Some(true),
             no_iec61850: Some(true),
             no_modbus_tcp: Some(true),
+            melsec_endpoints: Some(vec!["tcp://192.168.1.10:5000".into()]),
+            melsec: Some(true),
+            no_melsec: Some(false),
             no_netbios: Some(true),
             no_smb: Some(true),
             no_rpc: Some(true),
@@ -3848,6 +4223,7 @@ mod tests {
             "--no-dnp3",
             "--no-iec61850",
             "--no-modbus-tcp",
+            "--disable-melsec",
             "--no-netbios",
             "--no-http",
             "--no-ads",
@@ -3879,6 +4255,7 @@ mod tests {
         assert!(args.no_dnp3);
         assert!(args.no_iec61850);
         assert!(args.no_modbus_tcp);
+        assert!(args.no_melsec);
         assert!(args.no_netbios);
         assert!(args.no_http);
         assert!(args.no_ads);
@@ -4790,6 +5167,8 @@ mod tests {
             snmp: vec![snmp::Settings::default()],
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
+            melsec: false,
+            melsec_endpoints: BTreeMap::new(),
             micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
             upload: None,
         };
@@ -4850,6 +5229,8 @@ mod tests {
             snmp: Vec::new(),
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
+            melsec: false,
+            melsec_endpoints: BTreeMap::new(),
             micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
             upload: None,
         };
@@ -5052,6 +5433,8 @@ mod tests {
             snmp: Vec::new(),
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
+            melsec: false,
+            melsec_endpoints: BTreeMap::new(),
             micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
             upload: None,
         }
@@ -5208,6 +5591,8 @@ mod tests {
                 credentials: Vec::new(),
             },
             ads: protocols::AdsSettings::default(),
+            melsec: false,
+            melsec_endpoints: BTreeMap::new(),
             micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
             upload: None,
         };
@@ -5284,6 +5669,8 @@ mod tests {
             snmp: Vec::new(),
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
+            melsec: false,
+            melsec_endpoints: BTreeMap::new(),
             micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
             upload: None,
         };
@@ -5340,6 +5727,8 @@ mod tests {
             }],
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
+            melsec: false,
+            melsec_endpoints: BTreeMap::new(),
             micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
             upload: None,
         };
@@ -5418,6 +5807,8 @@ mod tests {
             snmp: vec![snmp::Settings::default()],
             opcua: protocols::OpcuaSettings::default(),
             ads: protocols::AdsSettings::default(),
+            melsec: false,
+            melsec_endpoints: BTreeMap::new(),
             micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
             upload: None,
         };
@@ -5453,6 +5844,8 @@ mod tests {
                 snmp: Vec::new(),
                 opcua: protocols::OpcuaSettings::default(),
                 ads: protocols::AdsSettings::default(),
+                melsec: false,
+                melsec_endpoints: BTreeMap::new(),
                 micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
                 upload: None,
             },
@@ -5675,6 +6068,8 @@ mod tests {
                 snmp: Vec::new(),
                 opcua: protocols::OpcuaSettings::default(),
                 ads: protocols::AdsSettings::default(),
+                melsec: false,
+                melsec_endpoints: BTreeMap::new(),
                 micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
                 upload: None,
             },
@@ -6597,6 +6992,8 @@ mod tests {
                     snmp: Vec::new(),
                     opcua: protocols::OpcuaSettings::default(),
                     ads: protocols::AdsSettings::default(),
+                    melsec: false,
+                    melsec_endpoints: BTreeMap::new(),
                     micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
                     upload: None,
                 },

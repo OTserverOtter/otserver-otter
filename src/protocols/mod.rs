@@ -16,6 +16,7 @@ mod fins;
 mod fox;
 mod http;
 mod iec61850;
+mod melsec;
 mod modbus;
 mod netbios;
 mod ntlm;
@@ -31,6 +32,49 @@ pub use opcua::{
 };
 
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MelsecEndpoint {
+    pub port: u16,
+    pub transport: MelsecTransport,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MelsecTransport {
+    Tcp,
+    Udp,
+}
+
+pub const MELSEC_DEFAULT_ENDPOINTS: [MelsecEndpoint; 10] = {
+    let ports = [5000, 5001, 5002, 1025, 1026];
+    let mut endpoints = [MelsecEndpoint {
+        port: 0,
+        transport: MelsecTransport::Tcp,
+    }; 10];
+    let mut i = 0;
+    while i < ports.len() {
+        endpoints[2 * i].port = ports[i];
+        endpoints[2 * i + 1] = MelsecEndpoint {
+            port: ports[i],
+            transport: MelsecTransport::Udp,
+        };
+        i += 1;
+    }
+    endpoints
+};
+
+pub fn melsec_unicast(target: Ipv4Addr) -> bool {
+    !target.is_unspecified() && target.octets()[0] < 224
+}
+
+impl MelsecTransport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
 
 pub struct ProbeResult {
     pub observations: Vec<Observation>,
@@ -202,11 +246,60 @@ pub async fn scan_with_cancellation(
     ads_settings: &AdsSettings,
     cancelled: &AtomicBool,
 ) -> ProbeResult {
-    if selection.any() {
+    scan_with_melsec(target, mac, selection, opcua, ads_settings, cancelled, None).await
+}
+
+pub async fn scan_with_melsec(
+    target: Ipv4Addr,
+    mac: Option<&str>,
+    selection: Selection,
+    opcua: &opcua::ProbeSettings,
+    ads_settings: &AdsSettings,
+    cancelled: &AtomicBool,
+    melsec_endpoint: Option<MelsecEndpoint>,
+) -> ProbeResult {
+    scan_with_melsec_endpoints(
+        target,
+        mac,
+        selection,
+        opcua,
+        ads_settings,
+        cancelled,
+        melsec_endpoint.as_slice(),
+    )
+    .await
+}
+
+pub async fn scan_with_melsec_endpoints(
+    target: Ipv4Addr,
+    mac: Option<&str>,
+    selection: Selection,
+    opcua: &opcua::ProbeSettings,
+    ads_settings: &AdsSettings,
+    cancelled: &AtomicBool,
+    melsec_endpoints: &[MelsecEndpoint],
+) -> ProbeResult {
+    const FIRST_MELSEC_PROBE: usize = 15;
+    let melsec_endpoints = if melsec_unicast(target) {
+        &melsec_endpoints[..melsec_endpoints.len().min(MELSEC_DEFAULT_ENDPOINTS.len())]
+    } else {
+        &[]
+    };
+    if selection.any() || !melsec_endpoints.is_empty() {
         crate::traffic::wait().await;
     }
     let completed = Mutex::new(Vec::new());
     let probes = async {
+        let probe_melsec = async |index: usize| {
+            if let Some(&endpoint) = melsec_endpoints.get(index) {
+                collect_probe(
+                    FIRST_MELSEC_PROBE + index,
+                    melsec::probe(target, endpoint, cancelled, melsec_endpoints.len() > 1),
+                    &completed,
+                )
+                .await;
+            }
+        };
         tokio::join!(
             collect_probe(0, probe_if(selection.s7, s7::probe(target)), &completed),
             collect_probe(
@@ -266,6 +359,16 @@ pub async fn scan_with_cancellation(
                 probe_if(selection.modbus_tcp, modbus::probe(target)),
                 &completed,
             ),
+            probe_melsec(0),
+            probe_melsec(1),
+            probe_melsec(2),
+            probe_melsec(3),
+            probe_melsec(4),
+            probe_melsec(5),
+            probe_melsec(6),
+            probe_melsec(7),
+            probe_melsec(8),
+            probe_melsec(9),
         );
     };
     let cancellation = async {
@@ -326,18 +429,34 @@ pub async fn scan_with_cancellation(
             take(14),
         ),
     ];
-    for (enabled, source, protocol, mut result) in results {
-        if !enabled {
-            continue;
-        }
+    let native_results = results
+        .into_iter()
+        .filter(|(enabled, _, _, _)| *enabled)
+        .map(|(_, source, protocol, result)| (source, protocol, result, None));
+    let melsec_results = melsec_endpoints.iter().enumerate().map(|(index, config)| {
+        (
+            Source::Melsec,
+            "melsec",
+            take(FIRST_MELSEC_PROBE + index),
+            Some(config),
+        )
+    });
+    for (source, protocol, mut result, melsec_endpoint) in native_results.chain(melsec_results) {
         if protocol == "beckhoff-ads"
             && cancelled.load(Ordering::Relaxed)
             && let Ok(Some(finding)) = &mut result
         {
             ads::mark_cancelled(finding);
         }
-        let endpoint = endpoint(protocol, target, opcua, ads_settings);
-        let (status, stage, messages) = classify_result(protocol, &endpoint, cancelled, &result);
+        let endpoint = match melsec_endpoint {
+            Some(config) => format!("{}/{}", config.transport.as_str(), config.port),
+            _ => endpoint(protocol, target, opcua, ads_settings),
+        };
+        let (status, mut stage, messages) =
+            classify_result(protocol, &endpoint, cancelled, &result);
+        if protocol == "melsec" && matches!(stage, "probe" | "response") {
+            stage = "read-type-name";
+        }
         outcomes.push(ProbeOutcome {
             source,
             protocol,
@@ -373,10 +492,11 @@ pub async fn scan_with_cancellation(
                     );
                     raw.insert(
                         "subject".into(),
-                        mac.map_or_else(
-                            || serde_json::json!({ "kind": "endpoint", "ipAddress": target }),
-                            |mac| serde_json::json!({ "kind": "device", "macAddress": mac }),
-                        ),
+                        mac.filter(|_| finding.source != Source::Melsec)
+                            .map_or_else(
+                                || serde_json::json!({ "kind": "endpoint", "ipAddress": target }),
+                                |mac| serde_json::json!({ "kind": "device", "macAddress": mac }),
+                            ),
                     );
                     raw.insert(
                         "listeners".into(),
@@ -507,6 +627,7 @@ fn diagnostic_stage(protocol: &str, message: &str) -> &'static str {
             "modbus-report-server-id"
         }
         "modbus-tcp" => "modbus-read-device-id",
+        "melsec" => "read-type-name",
         "netbios" => "node-status",
         "smb" if message.contains("identity") || message.contains("challenge") => "session-setup",
         "smb" => "negotiate",
