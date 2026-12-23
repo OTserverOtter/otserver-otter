@@ -17,6 +17,7 @@ mod fins;
 mod fox;
 mod http;
 mod iec61850;
+mod mdns;
 mod melsec;
 mod modbus;
 mod netbios;
@@ -30,6 +31,9 @@ mod smb1;
 pub use ads::ProbeSettings as AdsSettings;
 pub use dpws::{
     DiscoveryMatch as DpwsDiscoveryMatch, discover_multicast as discover_dpws_multicast,
+};
+pub use mdns::{
+    DiscoveryMatch as MdnsDiscoveryMatch, discover_multicast as discover_mdns_multicast,
 };
 pub use opcua::{
     Credential as OpcuaCredential, Credentials as OpcuaCredentials, ProbeSettings as OpcuaSettings,
@@ -130,6 +134,7 @@ pub struct Selection {
     pub dnp3: bool,
     pub dpws: bool,
     pub iec61850: bool,
+    pub mdns: bool,
     pub modbus_tcp: bool,
     pub netbios: bool,
     pub smb: bool,
@@ -149,6 +154,7 @@ impl Selection {
             || self.dnp3
             || self.dpws
             || self.iec61850
+            || self.mdns
             || self.modbus_tcp
             || self.netbios
             || self.smb
@@ -168,6 +174,7 @@ impl Selection {
             (self.dnp3, "DNP3"),
             (self.dpws, "DPWS"),
             (self.iec61850, "IEC 61850"),
+            (self.mdns, "mDNS"),
             (self.modbus_tcp, "Modbus TCP"),
             (self.netbios, "NetBIOS"),
             (self.smb, "SMB"),
@@ -195,6 +202,7 @@ impl Default for Selection {
             dnp3: true,
             dpws: true,
             iec61850: true,
+            mdns: true,
             modbus_tcp: true,
             netbios: true,
             smb: true,
@@ -311,7 +319,33 @@ pub async fn scan_with_dpws_and_melsec(
     dpws_discovery: Option<DpwsDiscoveryMatch>,
     melsec_endpoints: &[MelsecEndpoint],
 ) -> ProbeResult {
-    const FIRST_MELSEC_PROBE: usize = 16;
+    scan_with_discovery_and_melsec(
+        target,
+        mac,
+        selection,
+        opcua,
+        ads_settings,
+        cancelled,
+        dpws_discovery,
+        None,
+        melsec_endpoints,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn scan_with_discovery_and_melsec(
+    target: Ipv4Addr,
+    mac: Option<&str>,
+    selection: Selection,
+    opcua: &opcua::ProbeSettings,
+    ads_settings: &AdsSettings,
+    cancelled: &AtomicBool,
+    dpws_discovery: Option<DpwsDiscoveryMatch>,
+    mdns_discovery: Option<MdnsDiscoveryMatch>,
+    melsec_endpoints: &[MelsecEndpoint],
+) -> ProbeResult {
+    const FIRST_MELSEC_PROBE: usize = 17;
     let melsec_endpoints = if melsec_unicast(target) {
         &melsec_endpoints[..melsec_endpoints.len().min(MELSEC_DEFAULT_ENDPOINTS.len())]
     } else {
@@ -328,6 +362,7 @@ pub async fn scan_with_dpws_and_melsec(
         ads_settings,
         cancelled,
         dpws_discovery,
+        mdns_discovery,
         melsec_endpoints,
         FIRST_MELSEC_PROBE,
         &completed,
@@ -390,6 +425,7 @@ pub async fn scan_with_dpws_and_melsec(
             take(14),
         ),
         (selection.dpws, Source::Dpws, "dpws", take(15)),
+        (selection.mdns, Source::Mdns, "mdns", take(16)),
     ];
     let native_results = results
         .into_iter()
@@ -460,8 +496,7 @@ pub async fn scan_with_dpws_and_melsec(
                                 |mac| serde_json::json!({ "kind": "device", "macAddress": mac }),
                             ),
                     );
-                    raw.insert(
-                        "listeners".into(),
+                    raw.entry("listeners").or_insert_with(|| {
                         Value::Array(
                             finding
                                 .ports
@@ -479,9 +514,11 @@ pub async fn scan_with_dpws_and_melsec(
                                     })
                                 })
                                 .collect(),
-                        ),
-                    );
-                    ensure_serial_claim(&finding.fields, raw);
+                        )
+                    });
+                    if finding.source != Source::Mdns {
+                        ensure_serial_claim(&finding.fields, raw);
+                    }
                 }
                 ports.append(&mut finding.ports);
                 observations.push(Observation {
@@ -521,6 +558,7 @@ fn endpoint(
         "dnp3" => "tcp/20000".into(),
         "dpws" => "udp/3702 and advertised HTTP/HTTPS XAddrs".into(),
         "iec61850" => "tcp/102 (MMS)".into(),
+        "mdns" => "udp/5353 (mDNS / DNS-SD)".into(),
         "modbus-tcp" => "tcp/502".into(),
         "netbios" => "udp/137".into(),
         "smb" => "tcp/445".into(),
@@ -553,6 +591,7 @@ fn timeout(protocol: &str) -> &'static str {
         "s7" => "2s per TSAP connect; 2s per response; 4s per SZL exchange",
         "dnp3" => "2s connect; up to 4s per response exchange",
         "dpws" => "2s WS-Discovery probe; 2s per DPWS metadata request",
+        "mdns" => "2s mDNS / DNS-SD browse and resolve",
         "opc-ua" => "4s endpoint request; 5s session; 4s per service request",
         "beckhoff-ads" => "2s per UDP/TCP exchange",
         _ => "2s",
@@ -590,6 +629,7 @@ fn diagnostic_stage(protocol: &str, message: &str) -> &'static str {
         "dpws" => "ws-discovery-probe",
         "iec61850" if message.contains("directory") => "mms-directory",
         "iec61850" => "mms-read",
+        "mdns" => "mdns-discovery",
         "modbus-tcp" if message.contains("report server id") || message.contains("0x11") => {
             "modbus-report-server-id"
         }
@@ -698,6 +738,7 @@ fn build_probes<'a>(
     ads_settings: &'a AdsSettings,
     cancelled: &'a AtomicBool,
     dpws_discovery: Option<DpwsDiscoveryMatch>,
+    mdns_discovery: Option<MdnsDiscoveryMatch>,
     melsec_endpoints: &'a [MelsecEndpoint],
     first_melsec_probe: usize,
     completed: &'a CompletedProbes,
@@ -816,6 +857,13 @@ fn build_probes<'a>(
         selection.dpws,
         15,
         || dpws::probe_with_discovery(target, dpws_discovery, cancelled),
+        completed,
+    );
+    push_probe(
+        &mut probes,
+        selection.mdns,
+        16,
+        || mdns::probe_with_discovery(target, mdns_discovery, cancelled),
         completed,
     );
     let candidate = melsec_endpoints.len() > 1;
@@ -996,6 +1044,7 @@ mod tests {
             dnp3: false,
             dpws: false,
             iec61850: false,
+            mdns: false,
             modbus_tcp: false,
             netbios: false,
             smb: false,
@@ -1057,6 +1106,7 @@ mod tests {
             dnp3: false,
             dpws: false,
             iec61850: false,
+            mdns: false,
             modbus_tcp: false,
             netbios: false,
             smb: false,
@@ -1158,6 +1208,7 @@ mod tests {
             dnp3: false,
             dpws: false,
             iec61850: false,
+            mdns: false,
             modbus_tcp: false,
             netbios: false,
             smb: false,
@@ -1256,6 +1307,7 @@ mod tests {
             dnp3: false,
             dpws: false,
             iec61850: false,
+            mdns: false,
             modbus_tcp: false,
             netbios: false,
             smb: false,
@@ -1380,6 +1432,7 @@ mod tests {
             dnp3: false,
             dpws: false,
             iec61850: false,
+            mdns: false,
             modbus_tcp: false,
             netbios: false,
             smb: false,
@@ -1505,6 +1558,7 @@ mod tests {
             dnp3: false,
             dpws: false,
             iec61850: false,
+            mdns: false,
             modbus_tcp: false,
             netbios: false,
             smb: false,
@@ -1598,6 +1652,7 @@ mod tests {
             dnp3: false,
             dpws: false,
             iec61850: false,
+            mdns: false,
             modbus_tcp: false,
             netbios: false,
             smb: false,
@@ -1749,6 +1804,7 @@ mod tests {
             ("dpws", "other", "ws-discovery-probe"),
             ("iec61850", "directory rejected", "mms-directory"),
             ("iec61850", "other", "mms-read"),
+            ("mdns", "other", "mdns-discovery"),
             (
                 "modbus-tcp",
                 "Report Server ID (FC 0x11) failed",
@@ -1812,6 +1868,7 @@ mod tests {
             dnp3: false,
             dpws: false,
             iec61850: false,
+            mdns: false,
             modbus_tcp: false,
             netbios: false,
             smb: false,

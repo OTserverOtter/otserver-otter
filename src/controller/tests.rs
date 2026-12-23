@@ -1042,6 +1042,7 @@ fn configuration_maps_profile_options_and_separate_credentials() {
         "noDnp3",
         "noDpws",
         "noIec61850",
+        "noMdns",
         "noModbusTcp",
         "noNetbios",
         "noSmb",
@@ -1169,10 +1170,12 @@ fn configuration_maps_profile_options_and_separate_credentials() {
     let mut standalone_modbus = assignment(&api);
     standalone_modbus.configuration["noModbusTcp"] = json!(true);
     standalone_modbus.configuration["noDpws"] = json!(true);
+    standalone_modbus.configuration["noMdns"] = json!(true);
     let standalone_config = mapped_config(&standalone_modbus, &api, &scanner()).unwrap();
     let standalone_options = resolve_scan(ScanArgs::default(), standalone_config, None).unwrap();
     assert!(!standalone_options.protocols.modbus_tcp);
     assert!(!standalone_options.protocols.dpws);
+    assert!(!standalone_options.protocols.mdns);
     assert!(!standalone_options.self_report);
     assert!(standalone_options.protocols.profinet);
 }
@@ -1199,6 +1202,7 @@ fn managed_configuration_rejects_unsafe_overrides_and_invalid_targets() {
         ("noArp", json!("yes")),
         ("noModbusTcp", json!("yes")),
         ("noDpws", json!("yes")),
+        ("noMdns", json!("yes")),
         ("selfReport", json!("yes")),
     ] {
         let mut job = assignment(&api);

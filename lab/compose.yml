@@ -252,6 +252,23 @@ services:
         ipv4_address: 172.30.0.27
         mac_address: '02:00:00:00:00:27'
 
+  mdns:
+    build:
+      context: .
+      dockerfile: devices/mdns/Dockerfile
+    environment:
+      OTTER_MDNS_IP: '172.30.0.28'
+    cap_drop: [ALL]
+    healthcheck:
+      test: [CMD-SHELL, 'test -f /tmp/mdns-ready']
+      interval: 1s
+      timeout: 3s
+      retries: 30
+    networks:
+      ot_lab:
+        ipv4_address: 172.30.0.28
+        mac_address: '02:00:00:00:00:28'
+
   test:
     build:
       context: ..
@@ -276,6 +293,7 @@ services:
       micro_otter: { condition: service_healthy }
       sig200: { condition: service_healthy }
       dpws: { condition: service_healthy }
+      mdns: { condition: service_healthy }
     volumes:
       - ./artifacts:/artifacts:Z
     networks:

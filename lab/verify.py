@@ -35,12 +35,14 @@ DEVICES = {
     "melsec_q": "02:00:00:00:00:24",
     "sig200": "02:00:00:00:00:26",
     "dpws": "02:00:00:00:00:27",
+    "mdns": "02:00:00:00:00:28",
     "lldp": "02:00:00:00:00:FE",
     "cdp": verify_cdp.PASSIVE_MAC,
 }
 SIG200_IP = "172.30.0.26"
 DPWS_IP = "172.30.0.27"
-TARGETS = [f"172.30.0.{number}" for number in (*range(10, 20), *range(21, 25))] + [SIG200_IP, DPWS_IP]
+MDNS_IP = "172.30.0.28"
+TARGETS = [f"172.30.0.{number}" for number in (*range(10, 20), *range(21, 25))] + [SIG200_IP, DPWS_IP, MDNS_IP]
 # Mitsubishi SLMP Reference Manual SH-080956ENG, §5.6 Read Type Name.
 MELSEC_DEVICES = {
     "melsec_iq_r": ("172.30.0.23", 5000, "R08CPU", "4801"),
@@ -166,7 +168,7 @@ def verify_melsec_override(run_id: str) -> None:
     ip = MELSEC_DEVICES["melsec_q"][0]
     flags = (
         "--no-profinet", "--no-s7", "--no-enip", "--no-bacnet", "--no-fins",
-        "--no-fox", "--no-dnp3", "--no-dpws", "--no-iec61850", "--no-modbus-tcp", "--no-netbios",
+        "--no-fox", "--no-dnp3", "--no-dpws", "--no-iec61850", "--no-mdns", "--no-modbus-tcp", "--no-netbios",
         "--no-smb", "--no-rpc", "--no-http", "--no-ads", "--no-opcua", "--no-snmp",
         "--no-lldp", "--no-cdp", "--melsec-endpoint", f"udp://{ip}:6000",
     )
@@ -207,6 +209,7 @@ def assert_full(result: dict) -> None:
         (port["key"], port["source"]) for port in modbus_device["ports"]
     }
     assert_dpws_device(by_mac(result, DEVICES["dpws"]))
+    assert_mdns_device(by_mac(result, DEVICES["mdns"]))
     assert ads["raw"]["fieldSources"]["runtimeVersion"]["amsPort"] == 851
     endpoints = {endpoint["amsPort"]: endpoint for endpoint in ads["raw"]["endpoints"]}
     assert set(endpoints) == {10000, 851, 801}
@@ -555,7 +558,7 @@ def assert_dpws_device(device: dict) -> None:
 def verify_dpws(run_id: str) -> None:
     other_protocols = (
         "--no-profinet", "--no-s7", "--no-enip", "--no-bacnet", "--no-fins",
-        "--no-fox", "--no-dnp3", "--no-iec61850", "--no-modbus-tcp", "--no-netbios",
+        "--no-fox", "--no-dnp3", "--no-iec61850", "--no-mdns", "--no-modbus-tcp", "--no-netbios",
         "--no-smb", "--no-rpc", "--no-http", "--no-ads", "--no-opcua", "--no-snmp",
         "--no-lldp", "--no-cdp", "--disable-melsec",
     )
@@ -578,9 +581,68 @@ def verify_dpws(run_id: str) -> None:
     print("DPWS / WS-Discovery virtual lab passed (sdc11073 DPWS 1.1, metadata exchange, disablement, endpoint scope).", flush=True)
 
 
+def assert_mdns_observation(mdns: dict) -> None:
+    assert mdns["source"] == "mdns"
+    assert mdns["warnings"] == []
+    assert mdns["fields"]["hostname"] == "edge-gw-lab.local"
+    assert mdns["fields"]["name"] == "edge-gw-lab"
+    assert mdns["fields"]["vendor"] == "Acme Industrial"
+    assert mdns["fields"]["model"] == "EdgeGW-200"
+    assert mdns["fields"]["partNumber"] == "EGW200-01"
+    assert mdns["fields"]["firmwareVersion"] == "3.2.1"
+    assert mdns["fields"]["softwareVersion"] == "1.4.0"
+    assert mdns["fields"]["operatingSystem"] == "Linux 6.1"
+    assert mdns["fields"]["serialNumber"] == "EGW-MDNS-0028"
+    assert set(mdns["fields"]["protocols"]) == {"http", "mdns", "mqtt", "opc-ua", "ssh"}
+    assert "serialClaim" not in mdns["raw"]
+    listeners = mdns["raw"]["listeners"]
+    assert {"address": MDNS_IP, "transport": "udp", "port": 5353, "protocol": "mdns", "route": []} in listeners
+    assert {"address": MDNS_IP, "transport": "tcp", "port": 4840, "protocol": "opc-ua", "route": "/UA/EdgeLab"} in listeners
+    assert {"address": MDNS_IP, "transport": "tcp", "port": 8080, "protocol": "http", "route": "/ui"} in listeners
+    assert {"address": MDNS_IP, "transport": "tcp", "port": 22, "protocol": "ssh", "route": []} in listeners
+    assert {"address": MDNS_IP, "transport": "tcp", "port": 1883, "protocol": "mqtt", "route": []} in listeners
+    opcua_service = next(s for s in mdns["raw"]["services"] if s["serviceType"] == "_opcua-tcp._tcp.local")
+    assert opcua_service["capabilities"] == ["LDS", "DA"]
+    assert opcua_service["txt"]["auth"] == "none"
+    assert opcua_service["txt"]["txtvers"] == "1"
+
+
+def assert_mdns_device(device: dict) -> None:
+    mdns = observation(device, "mdns")
+    assert_mdns_observation(mdns)
+    mdns_ports = {port["key"] for port in device["ports"] if port["source"] == "mdns"}
+    assert {"udp:5353", "tcp:4840", "tcp:8080", "tcp:22", "tcp:1883"} <= mdns_ports
+
+
+def verify_mdns(run_id: str) -> None:
+    other_protocols = (
+        "--no-profinet", "--no-s7", "--no-enip", "--no-bacnet", "--no-fins",
+        "--no-fox", "--no-dnp3", "--no-dpws", "--no-iec61850", "--no-modbus-tcp", "--no-netbios",
+        "--no-smb", "--no-rpc", "--no-http", "--no-ads", "--no-opcua", "--no-snmp",
+        "--no-lldp", "--no-cdp", "--disable-melsec",
+    )
+    disabled_path = ARTIFACTS / f"mdns-disabled-{run_id}.otserver.json"
+    disabled = scan(disabled_path, [MDNS_IP], *other_protocols, "--no-mdns")
+    disabled_device = by_mac(disabled, DEVICES["mdns"])
+    assert not any(item["source"] == "mdns" for item in disabled_device["observations"])
+    assert not any(port["source"] == "mdns" for port in disabled_device["ports"])
+    os.chmod(disabled_path, 0o666)
+
+    unresolved_path = ARTIFACTS / f"mdns-unresolved-{run_id}.otserver.json"
+    unresolved = scan(unresolved_path, [MDNS_IP], *other_protocols, "--no-arp")
+    assert unresolved["devices"] == [] and len(unresolved["unresolved"]) == 1
+    evidence = unresolved["unresolved"][0]
+    assert_mdns_observation(evidence)
+    assert "macAddress" not in evidence and "macAddress" not in evidence["fields"]
+    assert evidence["raw"]["subject"]["kind"] == "endpoint"
+    assert evidence["raw"]["subject"]["ipAddress"] == MDNS_IP
+    os.chmod(unresolved_path, 0o666)
+    print("mDNS / DNS-SD virtual lab passed (python-zeroconf browse/resolve, services, protocols, disablement, endpoint scope).", flush=True)
+
+
 def verify_http(run_id: str) -> None:
     web_flags = tuple(f"--no-{protocol}" for protocol in (
-        "profinet", "s7", "enip", "bacnet", "fins", "fox", "dnp3", "dpws", "iec61850",
+        "profinet", "s7", "enip", "bacnet", "fins", "fox", "dnp3", "dpws", "iec61850", "mdns",
         "opcua", "snmp", "lldp", "netbios", "smb", "rpc", "ads",
     ))
     for mode in ("enabled", "disabled", "unresolved"):
@@ -607,7 +669,7 @@ def verify_http(run_id: str) -> None:
 def verify_ads(run_id: str) -> None:
     other_protocols = (
         "--no-profinet", "--no-s7", "--no-enip", "--no-bacnet", "--no-fins",
-        "--no-fox", "--no-dnp3", "--no-dpws", "--no-iec61850", "--no-netbios", "--no-smb",
+        "--no-fox", "--no-dnp3", "--no-dpws", "--no-iec61850", "--no-mdns", "--no-netbios", "--no-smb",
         "--no-rpc", "--no-http", "--no-opcua", "--no-snmp", "--no-lldp",
     )
     path = ARTIFACTS / f"beckhoff-ads-explicit-netid-{run_id}.otserver.json"
@@ -851,6 +913,7 @@ def main() -> None:
     verify_micro_otter.verify(scan, ARTIFACTS, run_id)
     verify_melsec_override(run_id)
     verify_dpws(run_id)
+    verify_mdns(run_id)
     verify_http(run_id)
     verify_ads(run_id)
     # Linux bridges suppress reserved LLDP multicast. Emit the independent fixture in the
@@ -910,7 +973,7 @@ def main() -> None:
     assert dnp3["raw"]["configurationId"] == "0A1B2C3D"
     assert dnp3["raw"]["attributeRecords"][0]["dataType"] == 1
     partial_path = ARTIFACTS / f"fins-partial-{run_id}.otserver.json"
-    partial_flags = [f"--no-{protocol}" for protocol in ("profinet", "s7", "enip", "bacnet", "fox", "dnp3", "dpws", "iec61850", "opcua", "snmp", "lldp", "netbios", "smb", "rpc", "ads")]
+    partial_flags = [f"--no-{protocol}" for protocol in ("profinet", "s7", "enip", "bacnet", "fox", "dnp3", "dpws", "iec61850", "mdns", "opcua", "snmp", "lldp", "netbios", "smb", "rpc", "ads")]
     partial = scan(partial_path, ["172.30.0.20"], *partial_flags, expect_partial=True)
     assert partial["scan"]["partial"] is True
     fins = observation(by_mac(partial, "02:00:00:00:00:20"), "omron-fins")
@@ -939,7 +1002,7 @@ def main() -> None:
     )
     native_flags = (
         "--no-profinet", "--no-s7", "--no-enip", "--no-bacnet", "--no-fins",
-        "--no-fox", "--no-dnp3", "--no-dpws", "--no-iec61850", "--no-opcua", "--no-snmp", "--no-lldp",
+        "--no-fox", "--no-dnp3", "--no-dpws", "--no-iec61850", "--no-mdns", "--no-opcua", "--no-snmp", "--no-lldp",
         "--no-http",
         "--no-ads",
         "--no-modbus-tcp",

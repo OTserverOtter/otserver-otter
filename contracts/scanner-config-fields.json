@@ -30,6 +30,7 @@
   "noIec61850",
   "noIoLink",
   "noLldp",
+  "noMdns",
   "noMelsec",
   "noModbusTcp",
   "noNetbios",

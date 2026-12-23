@@ -97,6 +97,7 @@ pub enum Source {
     Https,
     Iec61850,
     Lldp,
+    Mdns,
     Melsec,
     MicroOtter,
     ModbusTcp,
@@ -126,6 +127,7 @@ impl Source {
             Self::Https => "https",
             Self::Iec61850 => "iec61850",
             Self::Lldp => "lldp",
+            Self::Mdns => "mdns",
             Self::Melsec => "melsec",
             Self::MicroOtter => "micro-otter",
             Self::ModbusTcp => "modbus-tcp",
@@ -868,6 +870,7 @@ mod tests {
             Source::EthernetIp,
             Source::Iec61850,
             Source::Lldp,
+            Source::Mdns,
             Source::MicroOtter,
             Source::ModbusTcp,
             Source::Netbios,
@@ -886,12 +889,13 @@ mod tests {
         assert_eq!(labels[2], "dnp3");
         assert_eq!(labels[3], "dpws");
         assert_eq!(labels[4], "cdp");
-        assert_eq!(labels[8], "micro-otter");
-        assert_eq!(labels[9], "modbus-tcp");
-        assert_eq!(labels[10], "netbios");
-        assert_eq!(labels[13], "opc-ua");
-        assert_eq!(labels[17], "self-report");
-        assert_eq!(labels[19], "unknown");
+        assert_eq!(labels[8], "mdns");
+        assert_eq!(labels[9], "micro-otter");
+        assert_eq!(labels[10], "modbus-tcp");
+        assert_eq!(labels[11], "netbios");
+        assert_eq!(labels[14], "opc-ua");
+        assert_eq!(labels[18], "self-report");
+        assert_eq!(labels[20], "unknown");
         let devices = merge_devices(vec![
             Device {
                 mac_address: "invalid".into(),

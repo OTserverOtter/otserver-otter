@@ -109,6 +109,7 @@
             "https",
             "iec61850",
             "lldp",
+            "mdns",
             "melsec",
             "micro-otter",
             "modbus-tcp",

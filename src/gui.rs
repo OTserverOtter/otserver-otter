@@ -366,6 +366,7 @@ pub struct GuiApp {
     dnp3_enabled: bool,
     dpws_enabled: bool,
     iec61850_enabled: bool,
+    mdns_enabled: bool,
     modbus_tcp_enabled: bool,
     melsec_endpoints: String,
     melsec_enabled: bool,
@@ -468,6 +469,7 @@ impl GuiApp {
             dnp3_enabled: true,
             dpws_enabled: true,
             iec61850_enabled: true,
+            mdns_enabled: true,
             modbus_tcp_enabled: true,
             melsec_endpoints: String::new(),
             melsec_enabled: true,
@@ -577,6 +579,7 @@ impl GuiApp {
         self.dnp3_enabled = !(legacy_native_disabled || config.no_dnp3.unwrap_or(false));
         self.dpws_enabled = !(legacy_native_disabled || config.no_dpws.unwrap_or(false));
         self.iec61850_enabled = !(legacy_native_disabled || config.no_iec61850.unwrap_or(false));
+        self.mdns_enabled = !(legacy_native_disabled || config.no_mdns.unwrap_or(false));
         self.modbus_tcp_enabled =
             !(legacy_native_disabled || config.no_modbus_tcp.unwrap_or(false));
         self.melsec_endpoints = config.melsec_endpoints.unwrap_or_default().join("\n");
@@ -804,6 +807,7 @@ impl GuiApp {
         config.no_dnp3 = (!self.dnp3_enabled).then_some(true);
         config.no_dpws = (!self.dpws_enabled).then_some(true);
         config.no_iec61850 = (!self.iec61850_enabled).then_some(true);
+        config.no_mdns = (!self.mdns_enabled).then_some(true);
         config.no_modbus_tcp = (!self.modbus_tcp_enabled).then_some(true);
         let melsec_endpoints = self
             .melsec_endpoints
@@ -1827,6 +1831,7 @@ impl GuiApp {
                                 ("DNP3", &mut self.dnp3_enabled),
                                 ("DPWS", &mut self.dpws_enabled),
                                 ("IEC 61850", &mut self.iec61850_enabled),
+                                ("mDNS", &mut self.mdns_enabled),
                                 ("Modbus TCP", &mut self.modbus_tcp_enabled),
                                 ("NetBIOS", &mut self.netbios_enabled),
                                 ("SMB", &mut self.smb_enabled),
@@ -3496,6 +3501,24 @@ mod tests {
             assert_eq!(app.to_config().no_dpws, disabled.then_some(true));
             app.dpws_enabled = !app.dpws_enabled;
             assert_eq!(app.to_config().no_dpws, (!disabled).then_some(true));
+            assert_eq!(app.to_config().no_protocols, None);
+        }
+    }
+
+    #[test]
+    fn mdns_toggle_roundtrips_and_honors_legacy_disable() {
+        for (no_mdns, no_protocols) in [(None, None), (Some(true), None), (None, Some(true))] {
+            let config = ScannerConfig {
+                no_mdns,
+                no_protocols,
+                ..ScannerConfig::default()
+            };
+            let mut app = GuiApp::new(ScannerConfigs::Single(Box::new(config)));
+            let disabled = no_mdns.unwrap_or(false) || no_protocols.unwrap_or(false);
+            assert_eq!(app.mdns_enabled, !disabled);
+            assert_eq!(app.to_config().no_mdns, disabled.then_some(true));
+            app.mdns_enabled = !app.mdns_enabled;
+            assert_eq!(app.to_config().no_mdns, (!disabled).then_some(true));
             assert_eq!(app.to_config().no_protocols, None);
         }
     }

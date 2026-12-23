@@ -89,6 +89,17 @@ instructions are in `README.md`; detailed operator and development guidance foll
   `MetadataVersion` as firmware, and retain all unmapped WS-Discovery/DPWS fields in `raw` while
   filtering secret-like extension keys. `--no-dpws`, `noDpws`, the GUI toggle, and legacy
   `noProtocols` disable this probe. Managed disablement requires the `dpws-v1` capability.
+- mDNS / DNS-SD uses read-only active probing on UDP 5353: link-local multicast queries to
+  `224.0.0.251:5353` (TTL 255, QU unicast-response preference, plus a best-effort multicast
+  listener) starting with `_services._dns-sd._udp.local` PTR enumeration, bounded OT/IIoT service
+  type browsing, and SRV/TXT/A/AAAA resolution filtered strictly to the scan's allowed IPv4
+  targets, plus per-target unicast UDP 5353 fallback (including reverse `in-addr.arpa` PTR) for
+  targets that do not reply to multicast. Ignore goodbye records (`TTL = 0`), keep off-target A
+  records/services out of `ports`/`listeners`/`protocols`, reject malformed or looping DNS
+  compression pointers, filter secret-like TXT keys, and map unambiguous TXT metadata and `.local`
+  hostnames onto existing OTserver fields without emitting `serialClaim` or promoting `ver`/`sw` to
+  firmware. `--no-mdns`, `noMdns`, the GUI toggle, and legacy `noProtocols` disable this probe.
+  Managed disablement requires the `mdns-v1` capability.
 - Keep protocol framing and parsing in `src/protocols/` or the existing dedicated modules. Reject
   truncated, oversized, mismatched, or unsolicited responses.
 - Beckhoff ADS sends one unicast ServerInfo request to UDP 48899 and only `ReadDeviceInfo` and
@@ -561,6 +572,9 @@ inventory retrieval and certificate pinning independently of the Rust server.
 The [DPWS lab fixture](lab/devices/dpws/README.md) runs an unmodified `sdc11073` 3.0.0 OASIS DPWS
 1.1 / WS-Discovery 1.1 device (`172.30.0.27`) on the internal bridge and verifies metadata mapping,
 disablement, and MAC-less unresolved scoping.
+The [mDNS lab fixture](lab/devices/mdns/README.md) runs an unmodified `python-zeroconf` 0.136.2
+mDNS / DNS-SD responder (`172.30.0.28`) on the internal bridge and verifies service/protocol
+discovery, TXT metadata mapping, disablement, and MAC-less unresolved scoping.
 `./lab/test-pnio.sh` also tests ARP-only discovery with silent DCP and rejected API/module
 enumeration, confirming primary firmware recovery and per-record diagnostics.
 
