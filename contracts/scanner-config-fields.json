@@ -22,6 +22,7 @@
   "noBacnet",
   "noCdp",
   "noDnp3",
+  "noDpws",
   "noEnip",
   "noFins",
   "noFox",

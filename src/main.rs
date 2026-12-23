@@ -119,6 +119,8 @@ pub struct ScanArgs {
     #[arg(long)]
     pub no_dnp3: bool,
     #[arg(long)]
+    pub no_dpws: bool,
+    #[arg(long)]
     pub no_iec61850: bool,
     #[arg(long)]
     pub no_modbus_tcp: bool,
@@ -272,6 +274,8 @@ pub struct ScannerConfig {
     pub no_fox: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_dnp3: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_dpws: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_iec61850: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -464,6 +468,7 @@ pub struct ProtocolOptions {
     pub fins: bool,
     pub fox: bool,
     pub dnp3: bool,
+    pub dpws: bool,
     pub iec61850: bool,
     pub modbus_tcp: bool,
     pub netbios: bool,
@@ -490,6 +495,7 @@ impl Default for ProtocolOptions {
             fins: true,
             fox: true,
             dnp3: true,
+            dpws: true,
             iec61850: true,
             modbus_tcp: true,
             netbios: true,
@@ -921,6 +927,7 @@ pub fn resolve_scan(
         fins: !(no_native_protocols || args.no_fins || config.no_fins.unwrap_or(false)),
         fox: !(no_native_protocols || args.no_fox || config.no_fox.unwrap_or(false)),
         dnp3: !(no_native_protocols || args.no_dnp3 || config.no_dnp3.unwrap_or(false)),
+        dpws: !(no_native_protocols || args.no_dpws || config.no_dpws.unwrap_or(false)),
         iec61850: !(no_native_protocols || args.no_iec61850 || config.no_iec61850.unwrap_or(false)),
         modbus_tcp: !(no_native_protocols
             || args.no_modbus_tcp
@@ -1822,6 +1829,7 @@ async fn scan_with_cdp_capture(
         fins: options.protocols.fins,
         fox: options.protocols.fox,
         dnp3: options.protocols.dnp3,
+        dpws: options.protocols.dpws,
         iec61850: options.protocols.iec61850,
         modbus_tcp: options.protocols.modbus_tcp,
         netbios: options.protocols.netbios,
@@ -1831,12 +1839,30 @@ async fn scan_with_cdp_capture(
         opcua: options.protocols.opcua,
         ads: options.protocols.ads,
     };
-    let interface_prefixes = if options.melsec || !options.melsec_endpoints.is_empty() {
-        profinet::interface_ipv4_prefixes(&options.interface).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let interface_prefixes =
+        if options.melsec || !options.melsec_endpoints.is_empty() || native_selection.dpws {
+            profinet::interface_ipv4_prefixes(&options.interface).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
     let melsec_broadcasts = melsec_directed_broadcasts(&options.targets, &interface_prefixes);
+    let dpws_multicast = if native_selection.dpws
+        && !probe_targets.is_empty()
+        && !cancelled.load(Ordering::Relaxed)
+    {
+        let interface_ip = interface_prefixes
+            .iter()
+            .find_map(|prefix| prefix.split('/').next()?.parse::<Ipv4Addr>().ok());
+        match protocols::discover_dpws_multicast(interface_ip, &probe_targets, cancelled).await {
+            Ok(matches) => matches,
+            Err(error) => {
+                warnings.push(error);
+                BTreeMap::new()
+            }
+        }
+    } else {
+        BTreeMap::new()
+    };
     if (native_selection.any() || options.melsec || !options.melsec_endpoints.is_empty())
         && !cancelled.load(Ordering::Relaxed)
     {
@@ -1867,6 +1893,7 @@ async fn scan_with_cdp_capture(
             native_selection,
             &options.opcua,
             &options.ads,
+            &dpws_multicast,
             options.melsec,
             &options.melsec_endpoints,
             &melsec_broadcasts,
@@ -2666,6 +2693,7 @@ async fn probe_protocols(
     selection: protocols::Selection,
     opcua: &otserver_otter::protocols::OpcuaSettings,
     ads: &otserver_otter::protocols::AdsSettings,
+    dpws_multicast: &BTreeMap<Ipv4Addr, otserver_otter::protocols::DpwsDiscoveryMatch>,
     melsec_enabled: bool,
     melsec_endpoints: &BTreeMap<Ipv4Addr, otserver_otter::protocols::MelsecEndpoint>,
     melsec_broadcasts: &BTreeSet<Ipv4Addr>,
@@ -2701,6 +2729,7 @@ async fn probe_protocols(
             melsec_allowed && melsec_endpoint.is_some() && (!arp_enabled || mac.is_some());
         let opcua = opcua.clone();
         let ads = ads.clone();
+        let dpws_match = dpws_multicast.get(&ip).cloned();
         let cancellation = Arc::clone(cancelled);
         tasks.spawn(async move {
             let melsec_endpoints = if melsec_default {
@@ -2710,13 +2739,14 @@ async fn probe_protocols(
             } else {
                 &[]
             };
-            let result = protocols::scan_with_melsec_endpoints(
+            let result = protocols::scan_with_dpws_and_melsec(
                 ip,
                 mac.as_deref(),
                 selection,
                 &opcua,
                 &ads,
                 &cancellation,
+                dpws_match,
                 melsec_endpoints,
             )
             .await;
@@ -3722,6 +3752,7 @@ mod tests {
             fins: false,
             fox: false,
             dnp3: false,
+            dpws: false,
             iec61850: false,
             modbus_tcp: false,
             netbios: false,
@@ -3918,6 +3949,7 @@ mod tests {
             no_fins: Some(false),
             no_fox: Some(true),
             no_dnp3: Some(true),
+            no_dpws: Some(true),
             no_iec61850: Some(true),
             no_modbus_tcp: Some(true),
             melsec_endpoints: Some(vec!["tcp://192.168.1.10:5000".into()]),
@@ -4226,6 +4258,7 @@ mod tests {
             "--no-fins",
             "--no-fox",
             "--no-dnp3",
+            "--no-dpws",
             "--no-iec61850",
             "--no-modbus-tcp",
             "--disable-melsec",
@@ -4258,6 +4291,7 @@ mod tests {
         assert!(args.no_fins);
         assert!(args.no_fox);
         assert!(args.no_dnp3);
+        assert!(args.no_dpws);
         assert!(args.no_iec61850);
         assert!(args.no_modbus_tcp);
         assert!(args.no_melsec);
@@ -5316,6 +5350,7 @@ mod tests {
             fins: false,
             fox: false,
             dnp3: false,
+            dpws: false,
             iec61850: false,
             modbus_tcp: false,
             netbios: false,
@@ -5334,6 +5369,7 @@ mod tests {
             empty_selection,
             &protocols::OpcuaSettings::default(),
             &protocols::AdsSettings::default(),
+            &BTreeMap::new(),
             true,
             &BTreeMap::new(),
             &BTreeSet::new(),
@@ -5351,6 +5387,7 @@ mod tests {
             empty_selection,
             &protocols::OpcuaSettings::default(),
             &protocols::AdsSettings::default(),
+            &BTreeMap::new(),
             true,
             &BTreeMap::new(),
             &BTreeSet::new(),
@@ -7148,6 +7185,7 @@ mod tests {
                         fins: false,
                         fox: false,
                         dnp3: false,
+                        dpws: false,
                         iec61850: false,
                         modbus_tcp: false,
                         netbios: false,

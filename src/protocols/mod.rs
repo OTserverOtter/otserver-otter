@@ -11,6 +11,7 @@ use std::sync::{
 mod ads;
 mod bacnet;
 mod dnp3;
+mod dpws;
 mod enip;
 mod fins;
 mod fox;
@@ -27,6 +28,9 @@ mod smb;
 mod smb1;
 
 pub use ads::ProbeSettings as AdsSettings;
+pub use dpws::{
+    DiscoveryMatch as DpwsDiscoveryMatch, discover_multicast as discover_dpws_multicast,
+};
 pub use opcua::{
     Credential as OpcuaCredential, Credentials as OpcuaCredentials, ProbeSettings as OpcuaSettings,
 };
@@ -124,6 +128,7 @@ pub struct Selection {
     pub fins: bool,
     pub fox: bool,
     pub dnp3: bool,
+    pub dpws: bool,
     pub iec61850: bool,
     pub modbus_tcp: bool,
     pub netbios: bool,
@@ -142,6 +147,7 @@ impl Selection {
             || self.fins
             || self.fox
             || self.dnp3
+            || self.dpws
             || self.iec61850
             || self.modbus_tcp
             || self.netbios
@@ -160,6 +166,7 @@ impl Selection {
             (self.fins, "FINS"),
             (self.fox, "Fox"),
             (self.dnp3, "DNP3"),
+            (self.dpws, "DPWS"),
             (self.iec61850, "IEC 61850"),
             (self.modbus_tcp, "Modbus TCP"),
             (self.netbios, "NetBIOS"),
@@ -186,6 +193,7 @@ impl Default for Selection {
             fins: true,
             fox: true,
             dnp3: true,
+            dpws: true,
             iec61850: true,
             modbus_tcp: true,
             netbios: true,
@@ -279,7 +287,31 @@ pub async fn scan_with_melsec_endpoints(
     cancelled: &AtomicBool,
     melsec_endpoints: &[MelsecEndpoint],
 ) -> ProbeResult {
-    const FIRST_MELSEC_PROBE: usize = 15;
+    scan_with_dpws_and_melsec(
+        target,
+        mac,
+        selection,
+        opcua,
+        ads_settings,
+        cancelled,
+        None,
+        melsec_endpoints,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn scan_with_dpws_and_melsec(
+    target: Ipv4Addr,
+    mac: Option<&str>,
+    selection: Selection,
+    opcua: &opcua::ProbeSettings,
+    ads_settings: &AdsSettings,
+    cancelled: &AtomicBool,
+    dpws_discovery: Option<DpwsDiscoveryMatch>,
+    melsec_endpoints: &[MelsecEndpoint],
+) -> ProbeResult {
+    const FIRST_MELSEC_PROBE: usize = 16;
     let melsec_endpoints = if melsec_unicast(target) {
         &melsec_endpoints[..melsec_endpoints.len().min(MELSEC_DEFAULT_ENDPOINTS.len())]
     } else {
@@ -295,6 +327,7 @@ pub async fn scan_with_melsec_endpoints(
         opcua,
         ads_settings,
         cancelled,
+        dpws_discovery,
         melsec_endpoints,
         FIRST_MELSEC_PROBE,
         &completed,
@@ -356,6 +389,7 @@ pub async fn scan_with_melsec_endpoints(
             "modbus-tcp",
             take(14),
         ),
+        (selection.dpws, Source::Dpws, "dpws", take(15)),
     ];
     let native_results = results
         .into_iter()
@@ -485,6 +519,7 @@ fn endpoint(
         "omron-fins" => "tcp+udp/9600".into(),
         "niagara-fox" => "tcp/1911,4911".into(),
         "dnp3" => "tcp/20000".into(),
+        "dpws" => "udp/3702 and advertised HTTP/HTTPS XAddrs".into(),
         "iec61850" => "tcp/102 (MMS)".into(),
         "modbus-tcp" => "tcp/502".into(),
         "netbios" => "udp/137".into(),
@@ -517,6 +552,7 @@ fn timeout(protocol: &str) -> &'static str {
     match protocol {
         "s7" => "2s per TSAP connect; 2s per response; 4s per SZL exchange",
         "dnp3" => "2s connect; up to 4s per response exchange",
+        "dpws" => "2s WS-Discovery probe; 2s per DPWS metadata request",
         "opc-ua" => "4s endpoint request; 5s session; 4s per service request",
         "beckhoff-ads" => "2s per UDP/TCP exchange",
         _ => "2s",
@@ -549,6 +585,9 @@ fn diagnostic_stage(protocol: &str, message: &str) -> &'static str {
         "niagara-fox" if message.contains("tls") => "tls-hello",
         "niagara-fox" => "fox-hello",
         "dnp3" => "dnp3-read",
+        "dpws" if message.contains("metadata") => "metadata-exchange",
+        "dpws" if message.contains("resolve") => "ws-discovery-resolve",
+        "dpws" => "ws-discovery-probe",
         "iec61850" if message.contains("directory") => "mms-directory",
         "iec61850" => "mms-read",
         "modbus-tcp" if message.contains("report server id") || message.contains("0x11") => {
@@ -658,6 +697,7 @@ fn build_probes<'a>(
     opcua: &'a opcua::ProbeSettings,
     ads_settings: &'a AdsSettings,
     cancelled: &'a AtomicBool,
+    dpws_discovery: Option<DpwsDiscoveryMatch>,
     melsec_endpoints: &'a [MelsecEndpoint],
     first_melsec_probe: usize,
     completed: &'a CompletedProbes,
@@ -769,6 +809,13 @@ fn build_probes<'a>(
         selection.modbus_tcp,
         14,
         || modbus::probe(target),
+        completed,
+    );
+    push_probe(
+        &mut probes,
+        selection.dpws,
+        15,
+        || dpws::probe_with_discovery(target, dpws_discovery, cancelled),
         completed,
     );
     let candidate = melsec_endpoints.len() > 1;
@@ -947,6 +994,7 @@ mod tests {
             fins: false,
             fox: false,
             dnp3: false,
+            dpws: false,
             iec61850: false,
             modbus_tcp: false,
             netbios: false,
@@ -1007,6 +1055,7 @@ mod tests {
             fins: false,
             fox: true,
             dnp3: false,
+            dpws: false,
             iec61850: false,
             modbus_tcp: false,
             netbios: false,
@@ -1107,6 +1156,7 @@ mod tests {
             fins: false,
             fox: false,
             dnp3: false,
+            dpws: false,
             iec61850: false,
             modbus_tcp: false,
             netbios: false,
@@ -1204,6 +1254,7 @@ mod tests {
             fins: false,
             fox: false,
             dnp3: false,
+            dpws: false,
             iec61850: false,
             modbus_tcp: false,
             netbios: false,
@@ -1327,6 +1378,7 @@ mod tests {
             fins: false,
             fox: true,
             dnp3: false,
+            dpws: false,
             iec61850: false,
             modbus_tcp: false,
             netbios: false,
@@ -1451,6 +1503,7 @@ mod tests {
             fins: false,
             fox: false,
             dnp3: false,
+            dpws: false,
             iec61850: false,
             modbus_tcp: false,
             netbios: false,
@@ -1543,6 +1596,7 @@ mod tests {
             fins: false,
             fox: false,
             dnp3: false,
+            dpws: false,
             iec61850: false,
             modbus_tcp: false,
             netbios: false,
@@ -1686,6 +1740,13 @@ mod tests {
             ("niagara-fox", "TLS rejected", "tls-hello"),
             ("niagara-fox", "other", "fox-hello"),
             ("dnp3", "other", "dnp3-read"),
+            ("dpws", "DPWS metadata failed", "metadata-exchange"),
+            (
+                "dpws",
+                "WS-Discovery Resolve failed",
+                "ws-discovery-resolve",
+            ),
+            ("dpws", "other", "ws-discovery-probe"),
             ("iec61850", "directory rejected", "mms-directory"),
             ("iec61850", "other", "mms-read"),
             (
@@ -1749,6 +1810,7 @@ mod tests {
             fins: false,
             fox: false,
             dnp3: false,
+            dpws: false,
             iec61850: false,
             modbus_tcp: false,
             netbios: false,

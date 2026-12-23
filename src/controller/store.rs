@@ -9,6 +9,14 @@ pub(super) struct Store {
     pub(super) log: super::log::Log,
 }
 
+#[cfg(unix)]
+impl Drop for Store {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the lock descriptor until the child execs.
+        let _ = self._lock.unlock();
+    }
+}
+
 impl Store {
     pub(super) fn open(directory: Option<PathBuf>) -> Result<Self, Error> {
         let logging = directory.is_some();
@@ -53,11 +61,13 @@ impl Store {
             .map_err(|_| Error::Local("Could not open managed scanner lock."))?;
         lock.try_lock()
             .map_err(|_| Error::Local("Another managed scanner is using this state directory. Stop that controller before enrolling or changing its installation."))?;
-        Ok(Self {
-            log: super::log::Log::open(logging.then_some(directory.as_path()))?,
+        let mut store = Self {
+            log: super::log::Log::default(),
             directory,
             _lock: lock,
-        })
+        };
+        store.log = super::log::Log::open(logging.then_some(store.directory.as_path()))?;
+        Ok(store)
     }
 
     pub(super) fn directory(directory: Option<PathBuf>) -> Result<PathBuf, Error> {

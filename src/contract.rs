@@ -91,6 +91,7 @@ pub enum Source {
     BeckhoffAds,
     Cdp,
     Dnp3,
+    Dpws,
     EthernetIp,
     Http,
     Https,
@@ -119,6 +120,7 @@ impl Source {
             Self::BeckhoffAds => "beckhoff-ads",
             Self::Cdp => "cdp",
             Self::Dnp3 => "dnp3",
+            Self::Dpws => "dpws",
             Self::EthernetIp => "ethernet-ip",
             Self::Http => "http",
             Self::Https => "https",
@@ -861,6 +863,7 @@ mod tests {
             Source::Arp,
             Source::Bacnet,
             Source::Dnp3,
+            Source::Dpws,
             Source::Cdp,
             Source::EthernetIp,
             Source::Iec61850,
@@ -881,13 +884,14 @@ mod tests {
         .map(Source::label);
         assert_eq!(labels[0], "arp");
         assert_eq!(labels[2], "dnp3");
-        assert_eq!(labels[3], "cdp");
-        assert_eq!(labels[7], "micro-otter");
-        assert_eq!(labels[8], "modbus-tcp");
-        assert_eq!(labels[9], "netbios");
-        assert_eq!(labels[12], "opc-ua");
-        assert_eq!(labels[16], "self-report");
-        assert_eq!(labels[18], "unknown");
+        assert_eq!(labels[3], "dpws");
+        assert_eq!(labels[4], "cdp");
+        assert_eq!(labels[8], "micro-otter");
+        assert_eq!(labels[9], "modbus-tcp");
+        assert_eq!(labels[10], "netbios");
+        assert_eq!(labels[13], "opc-ua");
+        assert_eq!(labels[17], "self-report");
+        assert_eq!(labels[19], "unknown");
         let devices = merge_devices(vec![
             Device {
                 mac_address: "invalid".into(),

@@ -34,11 +34,13 @@ DEVICES = {
     "melsec_iq_r": "02:00:00:00:00:23",
     "melsec_q": "02:00:00:00:00:24",
     "sig200": "02:00:00:00:00:26",
+    "dpws": "02:00:00:00:00:27",
     "lldp": "02:00:00:00:00:FE",
     "cdp": verify_cdp.PASSIVE_MAC,
 }
 SIG200_IP = "172.30.0.26"
-TARGETS = [f"172.30.0.{number}" for number in (*range(10, 20), *range(21, 25))] + [SIG200_IP]
+DPWS_IP = "172.30.0.27"
+TARGETS = [f"172.30.0.{number}" for number in (*range(10, 20), *range(21, 25))] + [SIG200_IP, DPWS_IP]
 # Mitsubishi SLMP Reference Manual SH-080956ENG, §5.6 Read Type Name.
 MELSEC_DEVICES = {
     "melsec_iq_r": ("172.30.0.23", 5000, "R08CPU", "4801"),
@@ -164,7 +166,7 @@ def verify_melsec_override(run_id: str) -> None:
     ip = MELSEC_DEVICES["melsec_q"][0]
     flags = (
         "--no-profinet", "--no-s7", "--no-enip", "--no-bacnet", "--no-fins",
-        "--no-fox", "--no-dnp3", "--no-iec61850", "--no-modbus-tcp", "--no-netbios",
+        "--no-fox", "--no-dnp3", "--no-dpws", "--no-iec61850", "--no-modbus-tcp", "--no-netbios",
         "--no-smb", "--no-rpc", "--no-http", "--no-ads", "--no-opcua", "--no-snmp",
         "--no-lldp", "--no-cdp", "--melsec-endpoint", f"udp://{ip}:6000",
     )
@@ -204,6 +206,7 @@ def assert_full(result: dict) -> None:
     assert ("tcp:502", "modbus-tcp") in {
         (port["key"], port["source"]) for port in modbus_device["ports"]
     }
+    assert_dpws_device(by_mac(result, DEVICES["dpws"]))
     assert ads["raw"]["fieldSources"]["runtimeVersion"]["amsPort"] == 851
     endpoints = {endpoint["amsPort"]: endpoint for endpoint in ads["raw"]["endpoints"]}
     assert set(endpoints) == {10000, 851, 801}
@@ -516,9 +519,68 @@ def assert_web(observations: list[dict]) -> None:
             assert raw["certificateValidation"] is False
 
 
+def assert_dpws_observation(dpws: dict) -> None:
+    assert dpws["source"] == "dpws"
+    assert dpws["warnings"] == []
+    assert dpws["fields"]["protocols"] == ["dpws"]
+    assert dpws["fields"]["name"] == "M580-LAB-01"
+    assert dpws["fields"]["vendor"] == "Schneider Electric"
+    assert dpws["fields"]["model"] == "Modicon M580"
+    assert dpws["fields"]["catalogNumber"] == "BMEP582040"
+    assert dpws["fields"]["firmwareVersion"] == "4.10"
+    assert dpws["fields"]["serialNumber"] == "SE-M580-LAB001"
+    assert dpws["raw"]["dpwsVersion"] == "1.1"
+    assert dpws["raw"]["wsDiscovery"]["version"] == "1.1"
+    assert dpws["raw"]["wsDiscovery"]["discoveryMechanism"] == "multicast-probe"
+    assert dpws["raw"]["wsDiscovery"]["deviceUuid"] == "11112222-3333-4444-5555-666677778888"
+    assert dpws["raw"]["wsDiscovery"]["metadataVersion"] == "1"
+    assert dpws["raw"]["metadataExchange"]["succeeded"] is True
+    assert dpws["raw"]["thisModel"]["manufacturerUrl"] == "https://www.se.com"
+    assert dpws["raw"]["thisModel"]["modelUrl"] == "https://www.se.com/product/BMEP582040"
+    assert dpws["raw"]["thisModel"]["presentationUrl"] == f"http://{DPWS_IP}/"
+    assert len(dpws["raw"]["relationship"]["hostedServices"]) >= 1
+    listeners = dpws["raw"]["listeners"]
+    assert any(item["transport"] == "udp" and item["port"] == 3702 for item in listeners)
+    assert any(item["transport"] == "tcp" and item["port"] > 0 for item in listeners)
+
+
+def assert_dpws_device(device: dict) -> None:
+    dpws = observation(device, "dpws")
+    assert_dpws_observation(dpws)
+    dpws_ports = {port["key"] for port in device["ports"] if port["source"] == "dpws"}
+    assert "udp:3702" in dpws_ports
+    assert any(key.startswith("tcp:") for key in dpws_ports)
+
+
+def verify_dpws(run_id: str) -> None:
+    other_protocols = (
+        "--no-profinet", "--no-s7", "--no-enip", "--no-bacnet", "--no-fins",
+        "--no-fox", "--no-dnp3", "--no-iec61850", "--no-modbus-tcp", "--no-netbios",
+        "--no-smb", "--no-rpc", "--no-http", "--no-ads", "--no-opcua", "--no-snmp",
+        "--no-lldp", "--no-cdp", "--disable-melsec",
+    )
+    disabled_path = ARTIFACTS / f"dpws-disabled-{run_id}.otserver.json"
+    disabled = scan(disabled_path, [DPWS_IP], *other_protocols, "--no-dpws")
+    disabled_device = by_mac(disabled, DEVICES["dpws"])
+    assert not any(item["source"] == "dpws" for item in disabled_device["observations"])
+    assert not any(port["source"] == "dpws" for port in disabled_device["ports"])
+    os.chmod(disabled_path, 0o666)
+
+    unresolved_path = ARTIFACTS / f"dpws-unresolved-{run_id}.otserver.json"
+    unresolved = scan(unresolved_path, [DPWS_IP], *other_protocols, "--no-arp")
+    assert unresolved["devices"] == [] and len(unresolved["unresolved"]) == 1
+    evidence = unresolved["unresolved"][0]
+    assert_dpws_observation(evidence)
+    assert "macAddress" not in evidence and "macAddress" not in evidence["fields"]
+    assert evidence["raw"]["subject"]["kind"] == "endpoint"
+    assert evidence["raw"]["subject"]["ipAddress"] == DPWS_IP
+    os.chmod(unresolved_path, 0o666)
+    print("DPWS / WS-Discovery virtual lab passed (sdc11073 DPWS 1.1, metadata exchange, disablement, endpoint scope).", flush=True)
+
+
 def verify_http(run_id: str) -> None:
     web_flags = tuple(f"--no-{protocol}" for protocol in (
-        "profinet", "s7", "enip", "bacnet", "fins", "fox", "dnp3", "iec61850",
+        "profinet", "s7", "enip", "bacnet", "fins", "fox", "dnp3", "dpws", "iec61850",
         "opcua", "snmp", "lldp", "netbios", "smb", "rpc", "ads",
     ))
     for mode in ("enabled", "disabled", "unresolved"):
@@ -545,7 +607,7 @@ def verify_http(run_id: str) -> None:
 def verify_ads(run_id: str) -> None:
     other_protocols = (
         "--no-profinet", "--no-s7", "--no-enip", "--no-bacnet", "--no-fins",
-        "--no-fox", "--no-dnp3", "--no-iec61850", "--no-netbios", "--no-smb",
+        "--no-fox", "--no-dnp3", "--no-dpws", "--no-iec61850", "--no-netbios", "--no-smb",
         "--no-rpc", "--no-http", "--no-opcua", "--no-snmp", "--no-lldp",
     )
     path = ARTIFACTS / f"beckhoff-ads-explicit-netid-{run_id}.otserver.json"
@@ -788,6 +850,7 @@ def main() -> None:
     verify_sig200_reference()
     verify_micro_otter.verify(scan, ARTIFACTS, run_id)
     verify_melsec_override(run_id)
+    verify_dpws(run_id)
     verify_http(run_id)
     verify_ads(run_id)
     # Linux bridges suppress reserved LLDP multicast. Emit the independent fixture in the
@@ -847,7 +910,7 @@ def main() -> None:
     assert dnp3["raw"]["configurationId"] == "0A1B2C3D"
     assert dnp3["raw"]["attributeRecords"][0]["dataType"] == 1
     partial_path = ARTIFACTS / f"fins-partial-{run_id}.otserver.json"
-    partial_flags = [f"--no-{protocol}" for protocol in ("profinet", "s7", "enip", "bacnet", "fox", "dnp3", "iec61850", "opcua", "snmp", "lldp", "netbios", "smb", "rpc", "ads")]
+    partial_flags = [f"--no-{protocol}" for protocol in ("profinet", "s7", "enip", "bacnet", "fox", "dnp3", "dpws", "iec61850", "opcua", "snmp", "lldp", "netbios", "smb", "rpc", "ads")]
     partial = scan(partial_path, ["172.30.0.20"], *partial_flags, expect_partial=True)
     assert partial["scan"]["partial"] is True
     fins = observation(by_mac(partial, "02:00:00:00:00:20"), "omron-fins")
@@ -876,7 +939,7 @@ def main() -> None:
     )
     native_flags = (
         "--no-profinet", "--no-s7", "--no-enip", "--no-bacnet", "--no-fins",
-        "--no-fox", "--no-dnp3", "--no-iec61850", "--no-opcua", "--no-snmp", "--no-lldp",
+        "--no-fox", "--no-dnp3", "--no-dpws", "--no-iec61850", "--no-opcua", "--no-snmp", "--no-lldp",
         "--no-http",
         "--no-ads",
         "--no-modbus-tcp",

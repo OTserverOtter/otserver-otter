@@ -79,6 +79,16 @@ instructions are in `README.md`; detailed operator and development guidance foll
   arbitrary port ranges, alternate routes, retries,
   register reads, or control commands. Report the returned model and code as destination-module
   evidence, never as serial, firmware, rack/slot, or installed-module data.
+- DPWS / WS-Discovery uses read-only active probing: link-local multicast WS-Discovery 1.1 and 1.0
+  `Probe` requests (`239.255.255.250:3702`, TTL 1) filtered strictly to the scan's allowed IPv4
+  targets, plus per-target unicast UDP 3702 fallback for targets that do not reply to multicast,
+  optional `Resolve` when `XAddrs` is omitted, and bounded target-scoped HTTP/HTTPS `WS-Transfer
+  Get` metadata exchange (no proxies, redirects, retries, or off-target URLs; 2s timeout; 256 KiB
+  body cap). Map `ThisDevice` (`FriendlyName`, `FirmwareVersion`, `SerialNumber`) and `ThisModel`
+  (`Manufacturer`, `ModelName`, `ModelNumber`) to existing normalized fields without treating
+  `MetadataVersion` as firmware, and retain all unmapped WS-Discovery/DPWS fields in `raw` while
+  filtering secret-like extension keys. `--no-dpws`, `noDpws`, the GUI toggle, and legacy
+  `noProtocols` disable this probe. Managed disablement requires the `dpws-v1` capability.
 - Keep protocol framing and parsing in `src/protocols/` or the existing dedicated modules. Reject
   truncated, oversized, mismatched, or unsolicited responses.
 - Beckhoff ADS sends one unicast ServerInfo request to UDP 48899 and only `ReadDeviceInfo` and
@@ -548,6 +558,9 @@ PROFINET and a separate OpENer SIG200 adapter checked with pycomm3. Scapy advert
 SNMP Simulator CDP-MIB rows cover passive CDP and evidence-only SNMP neighbors. The
 [Micro-Otter fixture](lab/devices/micro-otter/README.md) uses Python and OpenSSL to check PQ-TLS
 inventory retrieval and certificate pinning independently of the Rust server.
+The [DPWS lab fixture](lab/devices/dpws/README.md) runs an unmodified `sdc11073` 3.0.0 OASIS DPWS
+1.1 / WS-Discovery 1.1 device (`172.30.0.27`) on the internal bridge and verifies metadata mapping,
+disablement, and MAC-less unresolved scoping.
 `./lab/test-pnio.sh` also tests ARP-only discovery with silent DCP and rejected API/module
 enumeration, confirming primary firmware recovery and per-record diagnostics.
 

@@ -235,6 +235,23 @@ services:
         ipv4_address: 172.30.0.26
         mac_address: '02:00:00:00:00:26'
 
+  dpws:
+    build:
+      context: .
+      dockerfile: devices/dpws/Dockerfile
+    environment:
+      OTTER_DPWS_IP: '172.30.0.27'
+    cap_drop: [ALL]
+    healthcheck:
+      test: [CMD-SHELL, 'test -f /tmp/dpws-ready']
+      interval: 1s
+      timeout: 3s
+      retries: 30
+    networks:
+      ot_lab:
+        ipv4_address: 172.30.0.27
+        mac_address: '02:00:00:00:00:27'
+
   test:
     build:
       context: ..
@@ -258,6 +275,7 @@ services:
       melsec_q: { condition: service_started }
       micro_otter: { condition: service_healthy }
       sig200: { condition: service_healthy }
+      dpws: { condition: service_healthy }
     volumes:
       - ./artifacts:/artifacts:Z
     networks:
