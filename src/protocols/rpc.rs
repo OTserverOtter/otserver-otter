@@ -34,44 +34,53 @@ fn bind() -> Vec<u8> {
 }
 
 pub(super) async fn probe(target: Ipv4Addr) -> Result<Option<Finding>, String> {
-    match tokio::time::timeout(TIMEOUT, exchange(target, 135)).await {
-        Ok(result) => result.map_err(|error| format!("RPC {target}: {error}")),
-        Err(_) => Err(format!(
-            "RPC bind exchange on TCP port 135 timed out after {} seconds.",
-            TIMEOUT.as_secs()
-        )),
-    }
+    exchange(target, 135).await.map_err(|error| {
+        if error.starts_with("RPC bind exchange") {
+            error
+        } else {
+            format!("RPC {target}: {error}")
+        }
+    })
 }
 
 async fn exchange(target: Ipv4Addr, number: u16) -> Result<Option<Finding>, String> {
+    let timeout_error = || {
+        format!(
+            "RPC bind exchange on TCP port {number} timed out after {} seconds.",
+            TIMEOUT.as_secs()
+        )
+    };
     crate::traffic::wait().await;
-    let mut stream = TcpStream::connect((target, number))
+    let mut stream = tokio::time::timeout(TIMEOUT, TcpStream::connect((target, number)))
         .await
+        .map_err(|_| timeout_error())?
         .map_err(|error| match error.kind() {
-            ErrorKind::ConnectionRefused => {
-                format!("connection refused on TCP port {number}")
-            }
+            ErrorKind::ConnectionRefused => format!("connection refused on TCP port {number}"),
             ErrorKind::TimedOut => format!("connection to TCP port {number} timed out"),
             _ => format!("TCP connection to port {number} failed: {error}"),
         })?;
     crate::traffic::wait().await;
-    stream.write_all(&bind()).await.map_err(|e| e.to_string())?;
-    let mut header = [0; 16];
-    stream
-        .read_exact(&mut header)
-        .await
-        .map_err(|e| e.to_string())?;
-    let length = usize::from(ntlm::u16le(&header, 8)?);
-    if !(16..=16384).contains(&length) {
-        return Err("invalid RPC fragment length".into());
-    }
-    let mut bytes = vec![0; length];
-    bytes[..16].copy_from_slice(&header);
-    stream
-        .read_exact(&mut bytes[16..])
-        .await
-        .map_err(|e| e.to_string())?;
-    parse(&bytes, number)
+    tokio::time::timeout(TIMEOUT, async {
+        stream.write_all(&bind()).await.map_err(|e| e.to_string())?;
+        let mut header = [0; 16];
+        stream
+            .read_exact(&mut header)
+            .await
+            .map_err(|e| e.to_string())?;
+        let length = usize::from(ntlm::u16le(&header, 8)?);
+        if !(16..=16384).contains(&length) {
+            return Err("invalid RPC fragment length".into());
+        }
+        let mut bytes = vec![0; length];
+        bytes[..16].copy_from_slice(&header);
+        stream
+            .read_exact(&mut bytes[16..])
+            .await
+            .map_err(|e| e.to_string())?;
+        parse(&bytes, number)
+    })
+    .await
+    .map_err(|_| timeout_error())?
 }
 
 fn parse(bytes: &[u8], number: u16) -> Result<Option<Finding>, String> {
@@ -389,5 +398,26 @@ mod tests {
             );
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn reports_bind_timeout_on_silent_peer() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let number = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; bind().len()];
+            let _ = stream.read_exact(&mut request).await;
+            tokio::time::sleep(TIMEOUT * 2).await;
+        });
+        let error = exchange(Ipv4Addr::LOCALHOST, number).await.err().unwrap();
+        assert_eq!(
+            error,
+            format!(
+                "RPC bind exchange on TCP port {number} timed out after {} seconds.",
+                TIMEOUT.as_secs()
+            )
+        );
+        server.abort();
     }
 }

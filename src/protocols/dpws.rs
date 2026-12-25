@@ -2442,6 +2442,7 @@ mod tests {
         assert!(cancelled.warnings.iter().any(|w| w.contains("cancelled")));
 
         // 2. Connection refused (closed port).
+        // Windows may retransmit loopback SYN past TIMEOUT before surfacing WSAECONNREFUSED.
         let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let closed_port = closed.local_addr().unwrap().port();
         drop(closed);
@@ -2453,6 +2454,16 @@ mod tests {
         )
         .await;
         assert!(refused.metadata.is_none());
+        #[cfg(windows)]
+        assert!(
+            refused
+                .warnings
+                .iter()
+                .any(|w| w.contains("failed") || w.contains("timed out")),
+            "unexpected closed-port warnings: {:?}",
+            refused.warnings
+        );
+        #[cfg(not(windows))]
         assert!(refused.warnings.iter().any(|w| w.contains("failed")));
 
         // 3. Body read error (premature EOF), double SOAP fault, malformed XML, and timeout.

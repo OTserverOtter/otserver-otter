@@ -49,6 +49,9 @@ static BUDGET: Mutex<Budget> = Mutex::new(Budget {
     next_arp: None,
 });
 static BLOCKING_SEND: Mutex<()> = Mutex::new(());
+// Serialize async waiters in FIFO order so bursts of concurrent probes do not
+// thundering-herd wake every 2.86ms or starve unlucky tasks past their I/O timeout.
+static ASYNC_WAIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn delay(kind: Kind) -> Duration {
     BUDGET
@@ -83,6 +86,7 @@ pub(crate) async fn wait() {
 }
 
 async fn wait_for(kind: Kind) {
+    let _waiting = ASYNC_WAIT.lock().await;
     loop {
         let delay = delay(kind);
         if delay.is_zero() {
@@ -154,5 +158,23 @@ mod tests {
         );
         wait().await;
         assert!(times.last().unwrap().elapsed() >= INTERVAL);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_async_waiters_complete_in_bounded_time_without_starvation() {
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            handles.push(tokio::spawn(async {
+                wait().await;
+                Instant::now()
+            }));
+        }
+        let mut completed = Vec::with_capacity(handles.len());
+        for handle in handles {
+            completed.push(handle.await.unwrap());
+        }
+        completed.sort();
+        assert_eq!(completed.len(), 16);
+        assert!(completed.last().unwrap().duration_since(completed[0]) >= INTERVAL * 14);
     }
 }

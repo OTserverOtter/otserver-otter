@@ -75,13 +75,18 @@ fn session_setup() -> Vec<u8> {
     bytes
 }
 
-pub(super) async fn send(stream: &mut TcpStream, bytes: &[u8]) -> Result<(), String> {
-    crate::traffic::wait().await;
+pub(super) async fn write_frame(stream: &mut TcpStream, bytes: &[u8]) -> Result<(), String> {
     stream
         .write_all(&(bytes.len() as u32).to_be_bytes())
         .await
         .map_err(|e| e.to_string())?;
     stream.write_all(bytes).await.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+pub(super) async fn send(stream: &mut TcpStream, bytes: &[u8]) -> Result<(), String> {
+    crate::traffic::wait().await;
+    write_frame(stream, bytes).await
 }
 
 async fn receive(stream: &mut TcpStream, command: u16, id: u64) -> Result<Vec<u8>, String> {
@@ -226,17 +231,19 @@ enum Negotiation {
 }
 
 pub(super) async fn exchange(target: Ipv4Addr, number: u16) -> Result<Option<Finding>, String> {
+    crate::traffic::wait().await;
+    let mut stream = tokio::time::timeout(TIMEOUT, TcpStream::connect((target, number)))
+        .await
+        .map_err(|_| format!("SMB negotiation on TCP port {number} timed out"))?
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::ConnectionRefused => {
+                format!("connection refused on TCP port {number}")
+            }
+            _ => format!("TCP connection to port {number} failed: {error}"),
+        })?;
+    crate::traffic::wait().await;
     let negotiated = tokio::time::timeout(TIMEOUT, async {
-        crate::traffic::wait().await;
-        let mut stream = TcpStream::connect((target, number))
-            .await
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::ConnectionRefused => {
-                    format!("connection refused on TCP port {number}")
-                }
-                _ => format!("TCP connection to port {number} failed: {error}"),
-            })?;
-        send(&mut stream, &negotiate()).await?;
+        write_frame(&mut stream, &negotiate()).await?;
         let Some(response) = read_frame(&mut stream).await? else {
             return Ok::<_, String>(Negotiation::Closed);
         };
@@ -291,8 +298,9 @@ pub(super) async fn exchange(target: Ipv4Addr, number: u16) -> Result<Option<Fin
         warnings: vec![],
     };
     // Keep validated SMB service evidence if NTLM is disabled, refused, or times out.
+    crate::traffic::wait().await;
     let identity = tokio::time::timeout(TIMEOUT, async {
-        send(&mut stream, &session_setup()).await?;
+        write_frame(&mut stream, &session_setup()).await?;
         let response = receive(&mut stream, 1, 1).await?;
         session_identity(&response)
     })
