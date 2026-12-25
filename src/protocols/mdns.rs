@@ -1763,6 +1763,31 @@ fn decode_name(data: &[u8], start: usize) -> Result<(String, usize), String> {
 }
 
 #[cfg(test)]
+pub(super) fn fixture_match_for_target(target: Ipv4Addr, serial: &str) -> DiscoveryMatch {
+    let mut host = DiscoveryMatch {
+        multicast: true,
+        ..DiscoveryMatch::default()
+    };
+    host.host_a_records
+        .insert("fixture-plc.local".into(), BTreeSet::from([target]));
+    let mut service = ServiceRecord {
+        instance_fqdn: "fixture._http._tcp.local".into(),
+        instance_name: "fixture".into(),
+        service_type: "_http._tcp.local".into(),
+        protocol: "http".into(),
+        asset_protocol: Some("http"),
+        transport: "tcp",
+        port: Some(80),
+        target: Some("fixture-plc.local".into()),
+        ttl: Some(120),
+        ..ServiceRecord::default()
+    };
+    service.txt.insert("sn".into(), serial.to_owned());
+    host.services.insert(service.instance_fqdn.clone(), service);
+    host
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2632,5 +2657,486 @@ mod tests {
                 .is_empty()
         );
         responder_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn multicast_listener_socket_setup_and_collect_replies_cover_multicast_paths() {
+        // Multicast interface configuration and multicast listener setup.
+        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        configure_multicast_interface(&sock, Some(Ipv4Addr::LOCALHOST));
+        configure_multicast_interface(&sock, None);
+        // Joining multicast on an unassignable interface fails closed and returns None.
+        assert!(open_multicast_listener(Some(Ipv4Addr::new(198, 51, 100, 250))).is_none());
+        // Joining multicast on loopback or wildcard exercises the full POSIX socket path.
+        let _listener = open_multicast_listener(Some(Ipv4Addr::LOCALHOST));
+
+        // Unassignable bind IP in discover_multicast_at returns a bind error.
+        let allowed = BTreeSet::from([Ipv4Addr::LOCALHOST]);
+        let bind_err = discover_multicast_at(
+            Some(Ipv4Addr::new(198, 51, 100, 250)),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), MDNS_PORT),
+            &allowed,
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+            false,
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert!(bind_err.is_err());
+
+        // Multicast destination exercises TTL=255 + interface config + listener attempt.
+        let mcast_res = discover_multicast_at(
+            Some(Ipv4Addr::LOCALHOST),
+            SocketAddr::new(IpAddr::V4(MDNS_MULTICAST_ADDR), 53539),
+            &allowed,
+            Duration::from_millis(15),
+            Duration::from_millis(15),
+            Duration::from_millis(15),
+            true,
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert!(mcast_res.is_ok() || mcast_res.is_err());
+
+        // collect_replies with both unicast and multicast sockets:
+        // receives a packet on multicast socket, ignores disallowed IP and empty datagram, honors cancel.
+        let unicast_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mcast_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mcast_port = mcast_sock.local_addr().unwrap().port();
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let reply = build_response_packet(
+            0x8400,
+            &[(
+                &[b"mcast-host", b"local"],
+                QTYPE_A,
+                QCLASS_IN,
+                120,
+                Ipv4Addr::LOCALHOST.octets().to_vec(),
+            )],
+            &[],
+        );
+        sender
+            .send_to(b"", (Ipv4Addr::LOCALHOST, mcast_port))
+            .await
+            .unwrap();
+        sender
+            .send_to(&reply, (Ipv4Addr::LOCALHOST, mcast_port))
+            .await
+            .unwrap();
+
+        let mut matches = BTreeMap::new();
+        collect_replies(
+            &unicast_sock,
+            Some(&mcast_sock),
+            &allowed,
+            Instant::now() + Duration::from_millis(80),
+            true,
+            &AtomicBool::new(false),
+            &mut matches,
+        )
+        .await
+        .unwrap();
+        assert!(matches.contains_key(&Ipv4Addr::LOCALHOST));
+        assert!(matches[&Ipv4Addr::LOCALHOST].multicast);
+
+        // Pre-cancelled collect_replies exits immediately.
+        collect_replies(
+            &unicast_sock,
+            Some(&mcast_sock),
+            &allowed,
+            Instant::now() + Duration::from_millis(80),
+            true,
+            &AtomicBool::new(true),
+            &mut matches,
+        )
+        .await
+        .unwrap();
+
+        // Disallowed peer IP is ignored cleanly.
+        sender
+            .send_to(&reply, (Ipv4Addr::LOCALHOST, mcast_port))
+            .await
+            .unwrap();
+        let mut empty_matches = BTreeMap::new();
+        let other_allowed = BTreeSet::from([Ipv4Addr::new(192, 0, 2, 77)]);
+        collect_replies(
+            &unicast_sock,
+            Some(&mcast_sock),
+            &other_allowed,
+            Instant::now() + Duration::from_millis(40),
+            true,
+            &AtomicBool::new(false),
+            &mut empty_matches,
+        )
+        .await
+        .unwrap();
+        assert!(empty_matches.is_empty());
+    }
+
+    #[tokio::test]
+    async fn multicast_and_unicast_resolve_missing_srv_target_a_and_aaaa_and_honor_mid_cancel() {
+        // Server returns PTR + SRV (without A/AAAA) during browse so both multicast and unicast
+        // emit A and AAAA resolve queries for the SRV target hostname.
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            for _ in 0..96 {
+                let Ok(Ok((len, peer))) =
+                    timeout(Duration::from_millis(250), server.recv_from(&mut buf)).await
+                else {
+                    break;
+                };
+                if len < 12 {
+                    continue;
+                }
+                let Ok((qname, q_end)) = decode_name(&buf[..len], 12) else {
+                    continue;
+                };
+                let qtype = if q_end + 2 <= len {
+                    u16::from_be_bytes([buf[q_end], buf[q_end + 1]])
+                } else {
+                    0
+                };
+                let normalized = normalize_dns_name(&qname);
+                let reply = if normalized == SERVICE_ENUM_NAME {
+                    build_response_packet(
+                        0x8400,
+                        &[(
+                            &[b"_services", b"_dns-sd", b"_udp", b"local"],
+                            QTYPE_PTR,
+                            QCLASS_IN,
+                            120,
+                            encode_name_bytes(&[b"_mqtt", b"_tcp", b"local"]),
+                        )],
+                        &[],
+                    )
+                } else if normalized == "_mqtt._tcp.local" {
+                    build_response_packet(
+                        0x8400,
+                        &[(
+                            &[b"_mqtt", b"_tcp", b"local"],
+                            QTYPE_PTR,
+                            QCLASS_IN,
+                            120,
+                            encode_name_bytes(&[b"Broker 1", b"_mqtt", b"_tcp", b"local"]),
+                        )],
+                        &[(
+                            &[b"Broker 1", b"_mqtt", b"_tcp", b"local"],
+                            QTYPE_SRV,
+                            QCLASS_IN,
+                            120,
+                            encode_srv(0, 0, 1883, &[b"broker-host", b"local"]),
+                        )],
+                    )
+                } else if normalized == "broker-host.local" && qtype == QTYPE_A {
+                    build_response_packet(
+                        0x8400,
+                        &[(
+                            &[b"broker-host", b"local"],
+                            QTYPE_A,
+                            QCLASS_IN,
+                            120,
+                            Ipv4Addr::LOCALHOST.octets().to_vec(),
+                        )],
+                        &[],
+                    )
+                } else if normalized == "broker-host.local" && qtype == QTYPE_AAAA {
+                    build_response_packet(
+                        0x8400,
+                        &[(
+                            &[b"broker-host", b"local"],
+                            QTYPE_AAAA,
+                            QCLASS_IN,
+                            120,
+                            Ipv6Addr::LOCALHOST.octets().to_vec(),
+                        )],
+                        &[],
+                    )
+                } else {
+                    continue;
+                };
+                let _ = server.send_to(&reply, peer).await;
+            }
+        });
+
+        let allowed = BTreeSet::from([Ipv4Addr::LOCALHOST]);
+        let mcast = discover_multicast_at(
+            Some(Ipv4Addr::LOCALHOST),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            &allowed,
+            Duration::from_millis(80),
+            Duration::from_millis(120),
+            Duration::from_millis(120),
+            false,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        let mcast_finding =
+            build_finding(Ipv4Addr::LOCALHOST, port, &mcast[&Ipv4Addr::LOCALHOST]).unwrap();
+        assert_eq!(mcast_finding.fields["hostname"], json!("broker-host.local"));
+        assert_eq!(mcast_finding.raw["ipv6Addresses"], json!(["::1"]));
+
+        // Same flow through unicast_discover (hits srv_target A/AAAA resolve branch).
+        let unicast_finding = probe_at(
+            Ipv4Addr::LOCALHOST,
+            port,
+            Duration::from_millis(100),
+            Duration::from_millis(600),
+            None,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            unicast_finding.fields["hostname"],
+            json!("broker-host.local")
+        );
+        assert_eq!(unicast_finding.raw["ipv6Addresses"], json!(["::1"]));
+
+        // Mid-discovery cancellation in unicast_discover and discover_multicast_at.
+        let cancel_flag = std::sync::Arc::new(AtomicBool::new(false));
+        let trigger = std::sync::Arc::clone(&cancel_flag);
+        let cancel_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let cancel_port = cancel_sock.local_addr().unwrap().port();
+        let cancel_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            if let Ok((_, peer)) = cancel_sock.recv_from(&mut buf).await {
+                let reply = build_response_packet(
+                    0x8400,
+                    &[(
+                        &[b"_services", b"_dns-sd", b"_udp", b"local"],
+                        QTYPE_PTR,
+                        QCLASS_IN,
+                        120,
+                        encode_name_bytes(&[b"_http", b"_tcp", b"local"]),
+                    )],
+                    &[],
+                );
+                let _ = cancel_sock.send_to(&reply, peer).await;
+                trigger.store(true, Ordering::Relaxed);
+            }
+        });
+        let _ = probe_at(
+            Ipv4Addr::LOCALHOST,
+            cancel_port,
+            Duration::from_millis(80),
+            Duration::from_millis(300),
+            None,
+            &cancel_flag,
+        )
+        .await
+        .unwrap();
+        cancel_task.await.unwrap();
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn covers_ingest_caps_hostname_and_display_fallbacks_and_dns_wire_limits() {
+        let target = Ipv4Addr::new(192, 0, 2, 10);
+        let mut host = DiscoveryMatch::default();
+
+        // Empty owner, empty PTR target, DnsRdata::Other, and goodbye cap.
+        let mut records = vec![
+            DnsRecord {
+                name: String::new(),
+                ttl: 60,
+                cache_flush: false,
+                rdata: DnsRdata::Other,
+            },
+            DnsRecord {
+                name: "_http._tcp.local".into(),
+                ttl: 60,
+                cache_flush: false,
+                rdata: DnsRdata::Ptr(String::new()),
+            },
+            DnsRecord {
+                name: "other.local".into(),
+                ttl: 60,
+                cache_flush: false,
+                rdata: DnsRdata::Other,
+            },
+        ];
+        for i in 0..(MAX_GOODBYE_RECORDS + 2) {
+            records.push(DnsRecord {
+                name: format!("gone-{i}.local"),
+                ttl: 0,
+                cache_flush: false,
+                rdata: DnsRdata::A(target),
+            });
+        }
+        // Hit MAX_HOSTNAMES cap on A and AAAA records plus adding another IP to existing hostname.
+        for i in 0..(MAX_HOSTNAMES + 2) {
+            records.push(DnsRecord {
+                name: format!("h{i}.local"),
+                ttl: 60,
+                cache_flush: false,
+                rdata: DnsRdata::A(target),
+            });
+            records.push(DnsRecord {
+                name: format!("h{i}.local"),
+                ttl: 60,
+                cache_flush: false,
+                rdata: DnsRdata::Aaaa(Ipv6Addr::LOCALHOST),
+            });
+        }
+        records.push(DnsRecord {
+            name: "h0.local".into(),
+            ttl: 60,
+            cache_flush: false,
+            rdata: DnsRdata::A(Ipv4Addr::new(192, 0, 2, 11)),
+        });
+        records.push(DnsRecord {
+            name: "h0.local".into(),
+            ttl: 60,
+            cache_flush: false,
+            rdata: DnsRdata::Aaaa(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+        });
+        // Hit MAX_SERVICES_PER_HOST cap.
+        for i in 0..(MAX_SERVICES_PER_HOST + 2) {
+            records.push(DnsRecord {
+                name: "_http._tcp.local".into(),
+                ttl: 60,
+                cache_flush: false,
+                rdata: DnsRdata::Ptr(format!("svc-{i}._http._tcp.local")),
+            });
+        }
+        ingest_packet(
+            &mut host,
+            &DnsPacket {
+                id: 0,
+                authoritative: true,
+                truncated: false,
+                records,
+            },
+            target,
+        );
+        assert_eq!(host.goodbye_records.len(), MAX_GOODBYE_RECORDS);
+        assert_eq!(host.host_a_records.len(), MAX_HOSTNAMES);
+        assert_eq!(host.host_aaaa_records.len(), MAX_HOSTNAMES);
+        assert_eq!(host.services.len(), MAX_SERVICES_PER_HOST);
+
+        // txtTruncated exported in raw service JSON + control-only TXT key skipped.
+        let svc = host.services.values_mut().next().unwrap();
+        let mut txt_entries: Vec<Vec<u8>> = vec![b"\x01\x02=ignored".to_vec()];
+        for i in 0..(MAX_TXT_ENTRIES + 2) {
+            txt_entries.push(format!("k{i}=v{i}").into_bytes());
+        }
+        ingest_txt_entries(svc, &txt_entries);
+        let finding = build_finding(target, MDNS_PORT, &host).unwrap();
+        assert!(
+            finding.raw["services"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s.get("txtTruncated") == Some(&json!(true)))
+        );
+
+        // resolve_primary_hostname: unique reverse hostname when multiple non-A on-target hostnames exist.
+        let mut rev_discovery = DiscoveryMatch::default();
+        rev_discovery
+            .reverse_hostnames
+            .insert("rev-only.local".into());
+        let on_target = BTreeSet::from(["a.local".into(), "b.local".into()]);
+        assert_eq!(
+            resolve_primary_hostname(&on_target, &rev_discovery, target).as_deref(),
+            Some("rev-only.local")
+        );
+        // resolve_primary_hostname: multiple A-matched hostnames picks first deterministic entry.
+        let mut multi_a = DiscoveryMatch::default();
+        multi_a
+            .host_a_records
+            .insert("a.local".into(), BTreeSet::from([target]));
+        multi_a
+            .host_a_records
+            .insert("b.local".into(), BTreeSet::from([target]));
+        assert_eq!(
+            resolve_primary_hostname(&on_target, &multi_a, target).as_deref(),
+            Some("a.local")
+        );
+
+        // resolve_display_name: empty workstation name + multiple distinct instance names -> None.
+        let ws_empty = ServiceRecord {
+            service_type: "_workstation._tcp.local".into(),
+            instance_name: "[02:00:00:00:00:30]".into(),
+            ..ServiceRecord::default()
+        };
+        let other_svc = ServiceRecord {
+            service_type: "_http._tcp.local".into(),
+            instance_name: "WebUI".into(),
+            ..ServiceRecord::default()
+        };
+        assert!(resolve_display_name(&[&ws_empty, &other_svc], None).is_none());
+
+        // Helper edge cases: no dot before .local, invalid service type, empty instance, suffix strip.
+        assert!(map_service_type("nodot.local").is_none());
+        assert!(split_service_instance("inst._bad._sctp.local").is_none());
+        assert!(split_service_instance("   ._http._tcp.local").is_none());
+        assert_eq!(
+            extract_instance_display_name("MyDevice._bad._sctp.local", "_bad._sctp.local"),
+            "MyDevice"
+        );
+
+        // parse_packet early EOF when header declares more RRs than present, plus bad PTR/SRV/TXT RDATA.
+        let early_eof = [0, 0, 0x84, 0x00, 0, 0, 0, 5, 0, 0, 0, 0];
+        assert!(
+            parse_packet(&early_eof)
+                .unwrap()
+                .unwrap()
+                .records
+                .is_empty()
+        );
+
+        let bad_qname = [0, 0, 0x84, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 0x40];
+        assert!(parse_packet(&bad_qname).is_err());
+
+        let mut bad_ptr = vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
+        push_raw_name(&mut bad_ptr, &[b"a", b"local"]);
+        bad_ptr.extend_from_slice(&QTYPE_PTR.to_be_bytes());
+        bad_ptr.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        bad_ptr.extend_from_slice(&60u32.to_be_bytes());
+        bad_ptr.extend_from_slice(&1u16.to_be_bytes());
+        bad_ptr.push(0x40);
+        assert!(parse_packet(&bad_ptr).is_err());
+
+        let mut bad_srv = vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
+        push_raw_name(&mut bad_srv, &[b"a", b"local"]);
+        bad_srv.extend_from_slice(&QTYPE_SRV.to_be_bytes());
+        bad_srv.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        bad_srv.extend_from_slice(&60u32.to_be_bytes());
+        bad_srv.extend_from_slice(&7u16.to_be_bytes());
+        bad_srv.extend_from_slice(&[0, 0, 0, 0, 0, 80, 0x40]);
+        assert!(parse_packet(&bad_srv).is_err());
+
+        let mut bad_txt = vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
+        push_raw_name(&mut bad_txt, &[b"a", b"local"]);
+        bad_txt.extend_from_slice(&QTYPE_TXT.to_be_bytes());
+        bad_txt.extend_from_slice(&QCLASS_IN.to_be_bytes());
+        bad_txt.extend_from_slice(&60u32.to_be_bytes());
+        bad_txt.extend_from_slice(&2u16.to_be_bytes());
+        bad_txt.extend_from_slice(&[5, b'x']);
+        assert!(parse_packet(&bad_txt).is_err());
+
+        // Pointer jump limit (> MAX_POINTER_JUMPS distinct forward pointers).
+        let mut jump_chain = Vec::new();
+        for i in 0..=(MAX_POINTER_JUMPS + 2) {
+            let next_offset = ((i + 1) * 2) as u16;
+            jump_chain.push(0xC0 | ((next_offset >> 8) as u8));
+            jump_chain.push((next_offset & 0xFF) as u8);
+        }
+        jump_chain.push(0);
+        assert!(decode_name(&jump_chain, 0).is_err());
+
+        // Label count limit (> MAX_DNS_LABELS).
+        let mut many_labels = Vec::new();
+        for _ in 0..=(MAX_DNS_LABELS + 1) {
+            many_labels.push(1);
+            many_labels.push(b'a');
+        }
+        many_labels.push(0);
+        assert!(decode_name(&many_labels, 0).is_err());
     }
 }

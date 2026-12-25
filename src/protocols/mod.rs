@@ -1999,4 +1999,28 @@ mod tests {
         assert_eq!(MelsecTransport::Tcp.as_str(), "tcp");
         assert_eq!(MelsecTransport::Udp.as_str(), "udp");
     }
+
+    #[tokio::test]
+    async fn scan_with_discovery_omits_serial_claim_for_mdns_findings() {
+        let mut selection = no_native_selection();
+        selection.mdns = true;
+        let pre = mdns::fixture_match_for_target(Ipv4Addr::LOCALHOST, "MDNS-SN-42");
+        let result = scan_with_discovery_and_melsec(
+            Ipv4Addr::LOCALHOST,
+            Some("02:00:00:00:00:42"),
+            selection,
+            &opcua::ProbeSettings::default(),
+            &AdsSettings::default(),
+            &AtomicBool::new(false),
+            None,
+            Some(pre),
+            &[],
+        )
+        .await;
+        assert_eq!(result.observations.len(), 1);
+        let obs = &result.observations[0];
+        assert_eq!(obs.source, Source::Mdns);
+        assert_eq!(obs.fields["serialNumber"], "MDNS-SN-42");
+        assert!(obs.raw.get("serialClaim").is_none());
+    }
 }

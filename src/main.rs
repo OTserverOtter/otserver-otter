@@ -5872,6 +5872,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_runs_local_dpws_and_mdns_discovery_and_writes_valid_export() {
+        let output = std::env::temp_dir().join(format!("{}.json", Uuid::new_v4()));
+        let protocols = ProtocolOptions {
+            dpws: true,
+            mdns: true,
+            ..no_protocols()
+        };
+        #[cfg(target_os = "linux")]
+        let interface = "lo".to_owned();
+        #[cfg(not(target_os = "linux"))]
+        let interface = "not-bound-for-ip-probes".to_owned();
+        let options = ScanOptions {
+            targets: vec![Ipv4Addr::LOCALHOST.to_string()],
+            interface,
+            source_mac: "00:11:22:33:44:55".into(),
+            output: output.clone(),
+            protocols,
+            allow_dcp_source: false,
+            self_report: false,
+            self_report_config: Default::default(),
+            snmp: Vec::new(),
+            opcua: protocols::OpcuaSettings::default(),
+            ads: protocols::AdsSettings::default(),
+            melsec: false,
+            melsec_endpoints: BTreeMap::new(),
+            micro_otter: otserver_otter::micro_otter::ProbeSettings::default(),
+            upload: None,
+        };
+
+        let _partial = scan(
+            "Local DPWS and mDNS",
+            &options,
+            &StdoutLogger,
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+        let export: ScanExport =
+            serde_json::from_slice(&tokio::fs::read(&output).await.unwrap()).unwrap();
+        tokio::fs::remove_file(output).await.unwrap();
+
+        assert_eq!(export.scan.targets, [Ipv4Addr::LOCALHOST.to_string()]);
+    }
+
+    #[tokio::test]
     async fn scan_retains_a_correlated_udp_identity_when_tcp_is_malformed() {
         // A closed port may time out on Windows instead of reporting connection refusal.
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 44818))

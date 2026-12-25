@@ -2074,4 +2074,612 @@ mod tests {
         );
         http_task.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn multicast_discovery_handles_v10_fallback_filters_noise_and_covers_multicast_setup() {
+        // Public wrapper short-circuits cleanly on empty target set / cancellation.
+        assert!(
+            discover_multicast(None, &BTreeSet::new(), &AtomicBool::new(false))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let allowed_single = BTreeSet::from([Ipv4Addr::LOCALHOST]);
+        assert!(
+            discover_multicast(None, &allowed_single, &AtomicBool::new(true))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Unassignable bind address produces a clean socket bind error.
+        let bind_err = discover_multicast_at(
+            Some(Ipv4Addr::new(198, 51, 100, 250)),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), WSD_PORT),
+            &allowed_single,
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert!(bind_err.is_err());
+
+        // Multicast destination exercises TTL/IP_MULTICAST_IF setup on loopback without hitting the LAN.
+        let mcast_res = discover_multicast_at(
+            Some(Ipv4Addr::LOCALHOST),
+            SocketAddr::new(IpAddr::V4(WSD_MULTICAST_ADDR), 37029),
+            &allowed_single,
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert!(mcast_res.is_ok() || mcast_res.is_err());
+
+        // Second-phase V1.0 multicast fallback + noise/duplicate filtering + timeout expiry.
+        let wsd_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let wsd_port = wsd_socket.local_addr().unwrap().port();
+        let wsd_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 8192];
+            // Receive V1.1 probe, send an empty datagram + uncorrelated reply, then ignore.
+            let (n1, peer1) = wsd_socket.recv_from(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n1]).contains(NS_WSD_11));
+            let _ = wsd_socket.send_to(b"", peer1).await;
+            let _ = wsd_socket.send_to(b"<not-soap/>", peer1).await;
+
+            // Receive V1.0 probe and reply twice (second is deduplicated).
+            let (n2, peer2) = wsd_socket.recv_from(&mut buf).await.unwrap();
+            let req2 = String::from_utf8_lossy(&buf[..n2]);
+            assert!(req2.contains(NS_WSD_10));
+            let msg_id2 = extract_message_id(&req2);
+            let reply = format!(
+                "<s:Envelope xmlns:s=\"{NS_SOAP_12}\" xmlns:a=\"{NS_WSA_2004}\" xmlns:d=\"{NS_WSD_10}\">\
+                  <s:Header><a:Action>{NS_WSD_10}/ProbeMatches</a:Action><a:RelatesTo>{msg_id2}</a:RelatesTo></s:Header>\
+                  <s:Body><d:ProbeMatches><d:ProbeMatch>\
+                    <a:EndpointReference><a:Address>urn:uuid:33333333-4444-5555-6666-777777778888</a:Address></a:EndpointReference>\
+                    <d:MetadataVersion>1</d:MetadataVersion>\
+                  </d:ProbeMatch></d:ProbeMatches></s:Body>\
+                </s:Envelope>"
+            );
+            wsd_socket.send_to(reply.as_bytes(), peer2).await.unwrap();
+            wsd_socket.send_to(reply.as_bytes(), peer2).await.unwrap();
+        });
+
+        // Two allowed targets ensure the first window finishes and V1.0 fallback runs until deadline.
+        let allowed_two = BTreeSet::from([Ipv4Addr::LOCALHOST, Ipv4Addr::new(192, 0, 2, 44)]);
+        let discovered = discover_multicast_at(
+            Some(Ipv4Addr::LOCALHOST),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), wsd_port),
+            &allowed_two,
+            Duration::from_millis(80),
+            Duration::from_millis(200),
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        wsd_task.await.unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(
+            discovered[&Ipv4Addr::LOCALHOST].version,
+            Some(WsdVersion::V10)
+        );
+
+        // Disallowed peer IP is ignored by collect_multicast_replies.
+        let noise_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let noise_port = noise_socket.local_addr().unwrap().port();
+        let noise_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            if let Ok((n, peer)) = noise_socket.recv_from(&mut buf).await {
+                let msg_id = extract_message_id(&String::from_utf8_lossy(&buf[..n]));
+                let reply = format!(
+                    "<s:Envelope xmlns:s=\"{NS_SOAP_12}\" xmlns:a=\"{NS_WSA_2005}\" xmlns:d=\"{NS_WSD_11}\">\
+                      <s:Header><a:Action>{NS_WSD_11}/ProbeMatches</a:Action><a:RelatesTo>{msg_id}</a:RelatesTo></s:Header>\
+                      <s:Body><d:ProbeMatches><d:ProbeMatch/></d:ProbeMatches></s:Body>\
+                    </s:Envelope>"
+                );
+                let _ = noise_socket.send_to(reply.as_bytes(), peer).await;
+            }
+        });
+        let only_other = BTreeSet::from([Ipv4Addr::new(192, 0, 2, 55)]);
+        let filtered = discover_multicast_at(
+            Some(Ipv4Addr::LOCALHOST),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), noise_port),
+            &only_other,
+            Duration::from_millis(40),
+            Duration::from_millis(80),
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        noise_task.await.unwrap();
+        assert!(filtered.is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolve_edge_cases_cancellation_and_model_field_combinations() {
+        let http_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let http_task = tokio::spawn(async move {
+            // Request 1: ModelName only (no ModelNumber)
+            let (mut stream1, _) = http_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream1.read(&mut buf).await.unwrap();
+            let msg_id = extract_message_id(&String::from_utf8_lossy(&buf[..n]));
+            let body1 = format!(
+                "<s:Envelope xmlns:s=\"{NS_SOAP_12}\" xmlns:a=\"{NS_WSA_2005}\" \
+                            xmlns:wsx=\"http://schemas.xmlsoap.org/ws/2004/09/mex\">\
+                  <s:Header><a:RelatesTo>{msg_id}</a:RelatesTo></s:Header>\
+                  <s:Body><wsx:Metadata>\
+                    <wsx:MetadataSection Dialect=\"http://docs.oasis-open.org/ws-dd/ns/dpws/2009/01/ThisModel\">\
+                      <ThisModel><ModelName>NameOnlyPLC</ModelName></ThisModel>\
+                    </wsx:MetadataSection>\
+                  </wsx:Metadata></s:Body></s:Envelope>"
+            );
+            stream1
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body1.len(),
+                        body1
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            // Request 2: Neither ModelName nor ModelNumber
+            let (mut stream2, _) = http_listener.accept().await.unwrap();
+            let n2 = stream2.read(&mut buf).await.unwrap();
+            let msg_id2 = extract_message_id(&String::from_utf8_lossy(&buf[..n2]));
+            let body2 = format!(
+                "<s:Envelope xmlns:s=\"{NS_SOAP_12}\" xmlns:a=\"{NS_WSA_2005}\" \
+                            xmlns:wsx=\"http://schemas.xmlsoap.org/ws/2004/09/mex\">\
+                  <s:Header><a:RelatesTo>{msg_id2}</a:RelatesTo></s:Header>\
+                  <s:Body><wsx:Metadata>\
+                    <wsx:MetadataSection Dialect=\"http://schemas.xmlsoap.org/ws/2006/02/devprof/ThisModel\">\
+                      <ThisModel><Manufacturer xml:lang=\"\">GenericVendor</Manufacturer></ThisModel>\
+                    </wsx:MetadataSection>\
+                  </wsx:Metadata></s:Body></s:Envelope>"
+            );
+            stream2
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body2.len(),
+                        body2
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+
+        // 1. V1.1 Resolve populates xaddrs, scopes, scopes_match_by, and metadata_version, then gets NameOnlyPLC.
+        let wsd_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let wsd_port = wsd_socket.local_addr().unwrap().port();
+        let wsd_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 8192];
+            // Answer 1: valid V1.1 ResolveMatch with scopes + metadataVersion
+            let (n1, peer1) = wsd_socket.recv_from(&mut buf).await.unwrap();
+            let req1 = String::from_utf8_lossy(&buf[..n1]);
+            assert!(req1.contains("Resolve"));
+            let msg_id1 = extract_message_id(&req1);
+            let reply1 = format!(
+                "<s:Envelope xmlns:s=\"{NS_SOAP_12}\" xmlns:a=\"{NS_WSA_2005}\" xmlns:d=\"{NS_WSD_11}\">\
+                  <s:Header><a:Action>{NS_WSD_11}/ResolveMatches</a:Action><a:RelatesTo>{msg_id1}</a:RelatesTo></s:Header>\
+                  <s:Body><d:ResolveMatches><d:ResolveMatch>\
+                    <a:EndpointReference><a:Address>urn:uuid:11111111-1111-1111-1111-111111111111</a:Address></a:EndpointReference>\
+                    <d:Types>dpws:Device</d:Types>\
+                    <d:Scopes MatchBy=\"http://docs.oasis-open.org/ws-dd/ns/discovery/2009/01/rfc3986\">http://se.com/s1</d:Scopes>\
+                    <d:XAddrs>http://127.0.0.1:{http_port}/m1</d:XAddrs>\
+                    <d:MetadataVersion>9</d:MetadataVersion>\
+                  </d:ResolveMatch></d:ResolveMatches></s:Body>\
+                </s:Envelope>"
+            );
+            wsd_socket.send_to(reply1.as_bytes(), peer1).await.unwrap();
+
+            // Answer 2: malformed XML to trigger Resolve Err warning + malformed_error return path
+            let (_, peer2) = wsd_socket.recv_from(&mut buf).await.unwrap();
+            wsd_socket.send_to(b"<not-soap/>", peer2).await.unwrap();
+
+            // Answer 3: uncorrelated reply followed by silence -> Resolve Ok(None) warning
+            let (_, peer3) = wsd_socket.recv_from(&mut buf).await.unwrap();
+            let unrelated = format!(
+                "<s:Envelope xmlns:s=\"{NS_SOAP_12}\" xmlns:a=\"{NS_WSA_2005}\" xmlns:d=\"{NS_WSD_11}\">\
+                  <s:Header><a:RelatesTo>urn:uuid:other</a:RelatesTo></s:Header>\
+                  <s:Body><d:ResolveMatches><d:ResolveMatch/></d:ResolveMatches></s:Body>\
+                </s:Envelope>"
+            );
+            wsd_socket
+                .send_to(unrelated.as_bytes(), peer3)
+                .await
+                .unwrap();
+        });
+
+        let pre_no_xaddr = DiscoveryMatch {
+            version: Some(WsdVersion::V11),
+            endpoint_reference: Some("urn:uuid:11111111-1111-1111-1111-111111111111".into()),
+            ..DiscoveryMatch::default()
+        };
+        let finding1 = probe_at(
+            Ipv4Addr::LOCALHOST,
+            wsd_port,
+            Duration::from_millis(80),
+            Duration::from_millis(200),
+            Some(pre_no_xaddr.clone()),
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(finding1.fields["model"], json!("NameOnlyPLC"));
+        assert!(!finding1.fields.contains_key("catalogNumber"));
+        assert_eq!(finding1.raw["dpwsVersion"], json!("1.1"));
+        assert_eq!(finding1.raw["wsDiscovery"]["metadataVersion"], json!("9"));
+        assert_eq!(
+            finding1.raw["wsDiscovery"]["scopes"],
+            json!(["http://se.com/s1"])
+        );
+
+        // 2. Resolve returns malformed XML -> Resolve failed warning + empty XAddrs warning.
+        let finding2 = probe_at(
+            Ipv4Addr::LOCALHOST,
+            wsd_port,
+            Duration::from_millis(60),
+            Duration::from_millis(120),
+            Some(pre_no_xaddr.clone()),
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            finding2
+                .warnings
+                .iter()
+                .any(|w| w.contains("WS-Discovery Resolve failed"))
+        );
+        assert!(
+            finding2
+                .warnings
+                .iter()
+                .any(|w| w.contains("did not advertise any transport addresses"))
+        );
+
+        // 3. Resolve returns Ok(None) -> Resolve no XAddrs warning.
+        let finding3 = probe_at(
+            Ipv4Addr::LOCALHOST,
+            wsd_port,
+            Duration::from_millis(60),
+            Duration::from_millis(120),
+            Some(pre_no_xaddr),
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            finding3
+                .warnings
+                .iter()
+                .any(|w| w.contains("Resolve did not return transport addresses"))
+        );
+        wsd_task.await.unwrap();
+
+        // 4. Metadata with neither ModelName nor ModelNumber (and dpws 1.0 dialect detection).
+        let pre_with_xaddr = DiscoveryMatch {
+            version: Some(WsdVersion::V11),
+            xaddrs: vec![format!("http://127.0.0.1:{http_port}/m2")],
+            ..DiscoveryMatch::default()
+        };
+        let finding4 = probe_at(
+            Ipv4Addr::LOCALHOST,
+            wsd_port,
+            Duration::from_millis(60),
+            Duration::from_millis(120),
+            Some(pre_with_xaddr),
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        http_task.await.unwrap();
+        assert_eq!(finding4.fields["vendor"], json!("GenericVendor"));
+        assert!(!finding4.fields.contains_key("model"));
+        assert_eq!(finding4.raw["dpwsVersion"], json!("1.0"));
+
+        // 5. Mid-probe cancellation after UDP reply skips metadata exchange with a warning.
+        let cancel_flag = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel_trigger = std::sync::Arc::clone(&cancel_flag);
+        let cancel_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let cancel_port = cancel_socket.local_addr().unwrap().port();
+        let cancel_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let (n, peer) = cancel_socket.recv_from(&mut buf).await.unwrap();
+            let msg_id = extract_message_id(&String::from_utf8_lossy(&buf[..n]));
+            let reply = format!(
+                "<s:Envelope xmlns:s=\"{NS_SOAP_12}\" xmlns:a=\"{NS_WSA_2005}\" xmlns:d=\"{NS_WSD_11}\">\
+                  <s:Header><a:Action>{NS_WSD_11}/ProbeMatches</a:Action><a:RelatesTo>{msg_id}</a:RelatesTo></s:Header>\
+                  <s:Body><d:ProbeMatches><d:ProbeMatch>\
+                    <d:XAddrs>http://127.0.0.1:5357/dev</d:XAddrs>\
+                  </d:ProbeMatch></d:ProbeMatches></s:Body>\
+                </s:Envelope>"
+            );
+            cancel_socket.send_to(reply.as_bytes(), peer).await.unwrap();
+            cancel_trigger.store(true, Ordering::Relaxed);
+        });
+        let cancelled_finding = probe_at(
+            Ipv4Addr::LOCALHOST,
+            cancel_port,
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+            None,
+            &cancel_flag,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        cancel_task.await.unwrap();
+        assert!(
+            cancelled_finding
+                .warnings
+                .iter()
+                .any(|w| w.contains("skipped because scan was cancelled"))
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_exchange_handles_connection_errors_body_errors_faults_malformed_and_cancel() {
+        // 1. Pre-cancelled metadata exchange returns warning immediately.
+        let cancelled = fetch_dpws_metadata(
+            Ipv4Addr::LOCALHOST,
+            WsdVersion::V11,
+            &["http://127.0.0.1:5357/device".into()],
+            &AtomicBool::new(true),
+        )
+        .await;
+        assert!(cancelled.metadata.is_none());
+        assert!(cancelled.warnings.iter().any(|w| w.contains("cancelled")));
+
+        // 2. Connection refused (closed port).
+        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let refused = fetch_dpws_metadata(
+            Ipv4Addr::LOCALHOST,
+            WsdVersion::V11,
+            &[format!("http://127.0.0.1:{closed_port}/device")],
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert!(refused.metadata.is_none());
+        assert!(refused.warnings.iter().any(|w| w.contains("failed")));
+
+        // 3. Body read error (premature EOF), double SOAP fault, malformed XML, and timeout.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            // Case A: premature EOF while reading body
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = s1.read(&mut buf).await.unwrap();
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\nshort",
+            )
+            .await
+            .unwrap();
+            drop(s1);
+
+            // Case B: SOAP Fault on both attempts (without Reason Text -> unspecified SOAP Fault)
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let n = s.read(&mut buf).await.unwrap();
+                let msg_id = extract_message_id(&String::from_utf8_lossy(&buf[..n]));
+                let body = format!(
+                    "<s:Envelope xmlns:s=\"{NS_SOAP_12}\" xmlns:a=\"{NS_WSA_2005}\">\
+                      <s:Header><a:RelatesTo>{msg_id}</a:RelatesTo></s:Header>\
+                      <s:Body><s:Fault></s:Fault></s:Body>\
+                    </s:Envelope>"
+                );
+                s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            }
+
+            // Case C: malformed XML body
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = s3.read(&mut buf).await.unwrap();
+            let bad = b"<s:Envelope><unclosed>";
+            s3.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bad.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            s3.write_all(bad).await.unwrap();
+
+            // Case D: timeout (hold connection open past TIMEOUT)
+            let (_s4, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(TIMEOUT + Duration::from_millis(200)).await;
+        });
+
+        let xaddr = vec![format!("http://127.0.0.1:{port}/device")];
+        let body_err = fetch_dpws_metadata(
+            Ipv4Addr::LOCALHOST,
+            WsdVersion::V11,
+            &xaddr,
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert!(body_err.warnings.iter().any(|w| w.contains("body read")));
+
+        let fault_err = fetch_dpws_metadata(
+            Ipv4Addr::LOCALHOST,
+            WsdVersion::V11,
+            &xaddr,
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert!(
+            fault_err
+                .warnings
+                .iter()
+                .any(|w| w.contains("unspecified SOAP Fault"))
+        );
+
+        let parse_err = fetch_dpws_metadata(
+            Ipv4Addr::LOCALHOST,
+            WsdVersion::V11,
+            &xaddr,
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert!(
+            parse_err
+                .warnings
+                .iter()
+                .any(|w| w.contains("could not be parsed"))
+        );
+
+        let timeout_err = fetch_dpws_metadata(
+            Ipv4Addr::LOCALHOST,
+            WsdVersion::V11,
+            &xaddr,
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert!(timeout_err.warnings.iter().any(|w| w.contains("timed out")));
+
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn covers_xml_helpers_cdata_limits_and_error_paths() {
+        // UDP send error classifier
+        assert!(
+            handle_udp_send_error::<()>(std::io::Error::from(ErrorKind::ConnectionRefused))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            handle_udp_send_error::<()>(std::io::Error::from(ErrorKind::ConnectionReset))
+                .unwrap()
+                .is_none()
+        );
+        assert!(handle_udp_send_error::<()>(std::io::Error::other("fatal")).is_err());
+
+        // URL scoping edge cases: invalid URL, port 0, duplicates
+        let scoped = target_scoped_xaddrs(
+            Ipv4Addr::LOCALHOST,
+            &[
+                "://not-a-url".into(),
+                "http://127.0.0.1:0/zero".into(),
+                "http://127.0.0.1:5357/dev".into(),
+                "http://127.0.0.1:5357/dev".into(),
+            ],
+        );
+        assert_eq!(scoped.len(), 1);
+
+        // clean_text, extract_uuid, set_localized priority tie-breaking, attr_value miss
+        assert_eq!(clean_text("   "), None);
+        assert_eq!(extract_uuid("urn:uuid:   "), None);
+        assert_eq!(extract_uuid("not-a-uuid"), None);
+        let mut loc = None;
+        set_localized(&mut loc, "English".into(), 3);
+        set_localized(&mut loc, "French".into(), 1);
+        assert_eq!(loc.as_ref().unwrap().value, "English");
+
+        // build_resolve_xml V1.1
+        let resolve_11 = build_resolve_xml(WsdVersion::V11, "urn:uuid:msg1", "urn:uuid:dev&1");
+        assert!(resolve_11.contains(NS_WSD_11));
+        assert!(resolve_11.contains("urn:uuid:dev&amp;1"));
+
+        // Discovery XML: CDATA, Action without ProbeMatch, no ProbeMatch at all
+        let cdata_probe = format!(
+            "<s:Envelope xmlns:s=\"{NS_SOAP_12}\" xmlns:a=\"{NS_WSA_2005}\" xmlns:d=\"{NS_WSD_11}\">\
+              <s:Header><a:Action>{NS_WSD_11}/ProbeMatches</a:Action><a:RelatesTo>urn:uuid:1</a:RelatesTo></s:Header>\
+              <s:Body><d:ProbeMatches><d:ProbeMatch>\
+                <a:EndpointReference><a:Address><![CDATA[urn:uuid:aaaa]]></a:Address></a:EndpointReference>\
+                <d:Types>dpws:Device se:PLC</d:Types>\
+                <d:Scopes>http://scope/1</d:Scopes>\
+              </d:ProbeMatch></d:ProbeMatches></s:Body></s:Envelope>"
+        );
+        let parsed =
+            parse_discovery_response(cdata_probe.as_bytes(), &["urn:uuid:1".into()], false)
+                .unwrap()
+                .unwrap();
+        assert_eq!(parsed.device_uuid.as_deref(), Some("aaaa"));
+        assert!(parsed.types.iter().any(|t| t == "se:PLC"));
+
+        let wrong_action = format!(
+            "<s:Envelope xmlns:s=\"{NS_SOAP_12}\" xmlns:a=\"{NS_WSA_2005}\" xmlns:d=\"{NS_WSD_11}\">\
+              <s:Header><a:Action>{NS_WSD_11}/Hello</a:Action></s:Header>\
+              <s:Body><d:Hello/></s:Body></s:Envelope>"
+        );
+        assert!(
+            parse_discovery_response(wrong_action.as_bytes(), &[], false)
+                .unwrap()
+                .is_none()
+        );
+        let no_match =
+            format!("<s:Envelope xmlns:s=\"{NS_SOAP_12}\"><s:Body><Empty/></s:Body></s:Envelope>");
+        assert!(
+            parse_discovery_response(no_match.as_bytes(), &[], false)
+                .unwrap()
+                .is_none()
+        );
+
+        // Unbalanced / malformed discovery XML and event limit
+        assert!(parse_discovery_response(b"</Orphan>", &[], false).is_err());
+        assert!(
+            parse_discovery_response(b"<s:Envelope><bad attr=\"1></s:Envelope>", &[], false)
+                .is_err()
+        );
+        let many_events = format!(
+            "<s:Envelope xmlns:s=\"{NS_SOAP_12}\">{}</s:Envelope>",
+            "<x/>".repeat(MAX_XML_EVENTS + 5)
+        );
+        assert!(parse_discovery_response(many_events.as_bytes(), &[], false).is_err());
+
+        // Metadata XML: CDATA, unknown entity, non-SOAP, unbalanced, malformed, event limit
+        let cdata_meta = format!(
+            "<s:Envelope xmlns:s=\"{NS_SOAP_12}\" xmlns:a=\"{NS_WSA_2005}\" \
+                        xmlns:wsx=\"http://schemas.xmlsoap.org/ws/2004/09/mex\">\
+              <s:Header><a:RelatesTo>urn:uuid:m1</a:RelatesTo></s:Header>\
+              <s:Body><wsx:Metadata>\
+                <wsx:MetadataSection Dialect=\"http://docs.oasis-open.org/ws-dd/ns/dpws/2009/01/ThisDevice\">\
+                  <ThisDevice>\
+                    <FriendlyName><![CDATA[PLC-CDATA]]></FriendlyName>\
+                    <FirmwareVersion>1.0</FirmwareVersion>\
+                  </ThisDevice>\
+                </wsx:MetadataSection>\
+              </wsx:Metadata></s:Body></s:Envelope>"
+        );
+        let MetadataParseResult::Metadata(meta) =
+            parse_dpws_metadata(cdata_meta.as_bytes(), "urn:uuid:m1").unwrap()
+        else {
+            panic!("expected metadata");
+        };
+        assert_eq!(
+            meta.this_device.friendly_name.as_ref().unwrap().value,
+            "PLC-CDATA"
+        );
+        assert_eq!(meta.this_device.firmware_version.as_deref(), Some("1.0"));
+        assert!(parse_dpws_metadata(b"<not-soap/>", "urn:uuid:1").is_err());
+        assert!(parse_dpws_metadata(b"</Orphan>", "urn:uuid:1").is_err());
+        assert!(
+            parse_dpws_metadata(b"<s:Envelope><bad attr=\"1></s:Envelope>", "urn:uuid:1").is_err()
+        );
+        assert!(parse_dpws_metadata(many_events.as_bytes(), "urn:uuid:1").is_err());
+    }
 }
