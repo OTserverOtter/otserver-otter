@@ -161,7 +161,7 @@ const MELSEC_ONLY_CONFIG: &[u8] = br#"{
   "targets":["127.0.0.1"],"interface":"lo","sourceMac":"00:11:22:33:44:55",
   "noArp":true,"noProfinet":true,"noSnmp":true,"noLldp":true,"noCdp":true,
   "noS7":true,"noEnip":true,"noBacnet":true,"noFins":true,"noFox":true,
-  "noDnp3":true,"noIec61850":true,"noModbusTcp":true,"noNetbios":true,
+  "noDnp3":true,"noDpws":true,"noIec61850":true,"noMdns":true,"noModbusTcp":true,"noNetbios":true,
   "noSmb":true,"noRpc":true,"noHttp":true,"noOpcua":true,"noAds":true
 }"#;
 

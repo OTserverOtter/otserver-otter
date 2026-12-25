@@ -208,14 +208,17 @@ fn identity(bytes: &[u8]) -> Result<(BTreeMap<String, Value>, Value), String> {
 }
 
 pub(super) async fn exchange(target: Ipv4Addr, number: u16) -> Result<Option<Finding>, String> {
+    crate::traffic::wait().await;
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout(TIMEOUT, TcpStream::connect((target, number))).await
+    else {
+        return Ok(None);
+    };
+    crate::traffic::wait().await;
     let negotiated = tokio::time::timeout(TIMEOUT, async {
-        crate::traffic::wait().await;
-        let Ok(mut stream) = TcpStream::connect((target, number)).await else {
-            return Ok::<_, String>(None);
-        };
-        smb::send(&mut stream, &negotiate()).await?;
+        smb::write_frame(&mut stream, &negotiate()).await?;
         let Some(response) = smb::read_frame(&mut stream).await? else {
-            return Ok(None);
+            return Ok::<_, String>(None);
         };
         Ok(Some((stream, response)))
     })
@@ -242,8 +245,9 @@ pub(super) async fn exchange(target: Ipv4Addr, number: u16) -> Result<Option<Fin
             .push("SMB1 identity request exceeds the server's receive limit".into());
         return Ok(Some(finding));
     }
+    crate::traffic::wait().await;
     let result = tokio::time::timeout(TIMEOUT, async {
-        smb::send(&mut stream, &request).await?;
+        smb::write_frame(&mut stream, &request).await?;
         let bytes = smb::read_frame(&mut stream)
             .await?
             .ok_or("SMB1 peer closed before identity")?;

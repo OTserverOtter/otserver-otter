@@ -91,11 +91,13 @@ pub enum Source {
     BeckhoffAds,
     Cdp,
     Dnp3,
+    Dpws,
     EthernetIp,
     Http,
     Https,
     Iec61850,
     Lldp,
+    Mdns,
     Melsec,
     MicroOtter,
     ModbusTcp,
@@ -119,11 +121,13 @@ impl Source {
             Self::BeckhoffAds => "beckhoff-ads",
             Self::Cdp => "cdp",
             Self::Dnp3 => "dnp3",
+            Self::Dpws => "dpws",
             Self::EthernetIp => "ethernet-ip",
             Self::Http => "http",
             Self::Https => "https",
             Self::Iec61850 => "iec61850",
             Self::Lldp => "lldp",
+            Self::Mdns => "mdns",
             Self::Melsec => "melsec",
             Self::MicroOtter => "micro-otter",
             Self::ModbusTcp => "modbus-tcp",
@@ -861,10 +865,12 @@ mod tests {
             Source::Arp,
             Source::Bacnet,
             Source::Dnp3,
+            Source::Dpws,
             Source::Cdp,
             Source::EthernetIp,
             Source::Iec61850,
             Source::Lldp,
+            Source::Mdns,
             Source::MicroOtter,
             Source::ModbusTcp,
             Source::Netbios,
@@ -881,13 +887,15 @@ mod tests {
         .map(Source::label);
         assert_eq!(labels[0], "arp");
         assert_eq!(labels[2], "dnp3");
-        assert_eq!(labels[3], "cdp");
-        assert_eq!(labels[7], "micro-otter");
-        assert_eq!(labels[8], "modbus-tcp");
-        assert_eq!(labels[9], "netbios");
-        assert_eq!(labels[12], "opc-ua");
-        assert_eq!(labels[16], "self-report");
-        assert_eq!(labels[18], "unknown");
+        assert_eq!(labels[3], "dpws");
+        assert_eq!(labels[4], "cdp");
+        assert_eq!(labels[8], "mdns");
+        assert_eq!(labels[9], "micro-otter");
+        assert_eq!(labels[10], "modbus-tcp");
+        assert_eq!(labels[11], "netbios");
+        assert_eq!(labels[14], "opc-ua");
+        assert_eq!(labels[18], "self-report");
+        assert_eq!(labels[20], "unknown");
         let devices = merge_devices(vec![
             Device {
                 mac_address: "invalid".into(),

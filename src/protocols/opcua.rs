@@ -96,10 +96,11 @@ async fn probe_port(
 
     // Slow presence check: GetEndpoints performs the HEL/ACK handshake, opens an unsecured
     // channel, and enumerates the endpoints with their user token policies.
-    let endpoints = match timeout(ENDPOINTS_TIMEOUT, async {
-        crate::traffic::wait().await;
-        client.get_endpoints(url.as_str(), &[], &[]).await
-    })
+    crate::traffic::wait().await;
+    let endpoints = match timeout(
+        ENDPOINTS_TIMEOUT,
+        client.get_endpoints(url.as_str(), &[], &[]),
+    )
     .await
     {
         Ok(Ok(endpoints)) => endpoints,
@@ -346,8 +347,8 @@ async fn connect_session(
     session.disable_reconnects();
     // Keep abort-on-drop ownership while connecting and transfer it to the probe on success.
     let mut event_loops = JoinSet::new();
+    crate::traffic::wait().await;
     let connected = timeout(SESSION_TIMEOUT, async {
-        crate::traffic::wait().await;
         event_loops.spawn(event_loop.run());
         tokio::select! {
             connected = session.wait_for_connection() => connected,
@@ -426,10 +427,11 @@ async fn browse_children(session: &Session, node: &NodeId) -> Result<Vec<Referen
         node_class_mask: 0,
         result_mask: 63,
     };
-    let results = timeout(SERVICE_TIMEOUT, async {
-        crate::traffic::wait().await;
-        session.browse(&[description], MAX_CHILDREN, None).await
-    })
+    crate::traffic::wait().await;
+    let results = timeout(
+        SERVICE_TIMEOUT,
+        session.browse(&[description], MAX_CHILDREN, None),
+    )
     .await
     .map_err(|_| "OPC UA browse timed out".to_string())?
     .map_err(|error| format!("OPC UA browse: {error}"))?;
@@ -465,13 +467,11 @@ async fn find_alias(
         method_id: method.clone(),
         input_arguments: Some(vec![Variant::String(UAString::from(""))]),
     };
-    let result = timeout(SERVICE_TIMEOUT, async {
-        crate::traffic::wait().await;
-        session.call_one(request).await
-    })
-    .await
-    .map_err(|_| "OPC UA FindAlias timed out".to_string())?
-    .map_err(|error| format!("OPC UA FindAlias: {error}"))?;
+    crate::traffic::wait().await;
+    let result = timeout(SERVICE_TIMEOUT, session.call_one(request))
+        .await
+        .map_err(|_| "OPC UA FindAlias timed out".to_string())?
+        .map_err(|error| format!("OPC UA FindAlias: {error}"))?;
     if result.status_code.is_bad() {
         return Err(format!("OPC UA FindAlias failed: {}", result.status_code));
     }
@@ -646,10 +646,11 @@ async fn collect_asset(
             data_encoding: QualifiedName::null(),
         })
         .collect();
-    let values = timeout(SERVICE_TIMEOUT, async {
-        crate::traffic::wait().await;
-        session.read(&reads, TimestampsToReturn::Source, 0.0).await
-    })
+    crate::traffic::wait().await;
+    let values = timeout(
+        SERVICE_TIMEOUT,
+        session.read(&reads, TimestampsToReturn::Source, 0.0),
+    )
     .await
     .map_err(|_| "OPC UA read timed out".to_string())?
     .map_err(|error| format!("OPC UA read: {error}"))?;
